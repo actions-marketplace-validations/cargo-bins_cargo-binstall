@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.13.48...binstalk-downloader-v0.14.0) - 2026-10-17
+
+### Added
+
+- add --dns to select the DNS resolver at runtime ([#2709](https://github.com/cargo-bins/cargo-binstall/pull/2709))
+
+## [0.13.48](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.13.47...binstalk-downloader-v0.13.48) - 2026-10-02
+
+### Other
+
+- Fix zip extraction to prevent absolute path ([#2685](https://github.com/cargo-bins/cargo-binstall/pull/2685))
+
+## [0.13.47](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.13.46...binstalk-downloader-v0.13.47) - 2026-09-26
+
+### Other
+
+- *(deps)* bump the deps group with 2 updates ([#2662](https://github.com/cargo-bins/cargo-binstall/pull/2662))
+
 ## [0.13.46](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.13.45...binstalk-downloader-v0.13.46) - 2026-09-05
 
 ### Other
