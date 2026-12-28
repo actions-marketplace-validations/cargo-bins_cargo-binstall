@@ -1,22 +1,23 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use base16::{decode as decode_base16, encode_lower as encode_base16};
-use binstalk_downloader::{
-    bytes::Bytes,
-    download::{DataVerifier, Download},
-    remote::{Client, RequestBuilder, Url},
+use binstalk_types::{
+    cargo_toml_binstall::{Meta, PkgFmt},
+    downloader::{Bytes, DataVerifier, Download, Remote, Url},
+    errors::{Exn, Result, ResultExt, bail},
+    message, redact_url,
 };
-use binstalk_types::cargo_toml_binstall::{Meta, TarBasedFmt};
 use cargo_toml_workspace::cargo_toml::Manifest;
-use compact_str::{format_compact, CompactString, ToCompactString};
+use compact_str::{CompactString, ToCompactString, format_compact};
+use jiff::Timestamp;
 use leon::{Template, Values};
 use semver::{Version, VersionReq};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Error as JsonError;
 use sha2::{Digest, Sha256};
-use tracing::{debug, instrument};
+use tracing::{debug, info, instrument};
 
-use crate::{visitor::ManifestVisitor, RegistryAuth, RegistryError};
+use crate::{RegistryAuth, not_found, publish_age::is_too_new, visitor::ManifestVisitor};
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct RegistryConfig {
@@ -25,91 +26,134 @@ pub(super) struct RegistryConfig {
     pub(super) auth_required: bool,
 }
 
-struct Sha256Digest {
-    expected: Vec<u8>,
-    actual: Option<Vec<u8>>,
-    state: Option<Sha256>,
-}
-
-impl Sha256Digest {
-    fn new(checksum: Vec<u8>) -> Self {
-        Self {
-            expected: checksum,
-            actual: None,
-            state: Some(Sha256::new()),
-        }
-    }
-}
+struct Sha256Digest(Sha256);
 
 impl DataVerifier for Sha256Digest {
     fn update(&mut self, data: &Bytes) {
-        if let Some(ref mut state) = &mut self.state {
-            state.update(data);
-        }
-    }
-
-    fn validate(&mut self) -> bool {
-        if let Some(state) = self.state.take() {
-            self.actual = Some(state.finalize().to_vec());
-        }
-
-        self.actual.as_ref().unwrap() == &self.expected
+        self.0.update(data);
     }
 }
 
 #[instrument(
     skip(client, crate_url),
     fields(
-        crate_url = format_args!("{crate_url}"),
+        crate_url = format_args!("{}", redact_url(crate_url.as_str())),
     ),
 )]
-pub(super) async fn parse_manifest(
-    client: Client,
+async fn parse_manifest(
+    client: Arc<dyn Remote>,
     crate_name: &str,
     crate_url: Url,
-    MatchedVersion { version, cksum }: MatchedVersion,
+    MatchedVersion { version, cksum, .. }: MatchedVersion,
     auth: Option<&RegistryAuth>,
-) -> Result<Manifest<Meta>, RegistryError> {
-    debug!("Fetching crate from: {crate_url} and extracting Cargo.toml from it");
+) -> Result<Manifest<Meta>> {
+    debug!(
+        "Fetching crate from: {} and extracting Cargo.toml from it",
+        redact_url(crate_url.as_str())
+    );
 
     let mut manifest_visitor = ManifestVisitor::new(format!("{crate_name}-{version}").into());
 
-    let checksum = decode_base16(cksum.as_bytes()).map_err(RegistryError::from)?;
-    let mut digest = Sha256Digest::new(checksum);
+    let checksum = decode_base16(cksum.as_bytes())
+        .or_raise_simple_msg("Failed to parse checksum encoded in hex")?;
+    let mut digest = Sha256Digest(Sha256::new());
 
-    Download::from_response_with_data_verifier(
-        apply_auth(client.get(crate_url), auth).send(true).await?,
-        &mut digest,
-    )
-    .and_visit_tar(TarBasedFmt::Tgz, &mut manifest_visitor)
-    .await?;
+    get(&*client, crate_url, auth)
+        .await?
+        .visit(PkgFmt::Tgz, &mut manifest_visitor, Some(&mut digest))
+        .await
+        .or_raise_simple_msg("Failed to download crate")?;
 
-    if !digest.validate() {
-        Err(RegistryError::UnmatchedChecksum {
-            expected: encode_base16(digest.expected.as_slice()).into(),
-            actual: encode_base16(digest.actual.unwrap().as_slice()).into(),
-        })
+    let actual = digest.0.finalize();
+    if actual[..] != checksum[..] {
+        bail!(message!(
+            "Expected checksum `{}`, actual checksum `{}`",
+            encode_base16(&checksum),
+            encode_base16(&actual)
+        ))
     } else {
         manifest_visitor.load_manifest()
     }
 }
 
-pub(super) fn apply_auth(request: RequestBuilder, auth: Option<&RegistryAuth>) -> RequestBuilder {
-    if let Some(auth) = auth {
-        request.header("Authorization", auth.token())
-    } else {
-        request
+/// A crate version found in the registry index.
+///
+/// Its manifest is only downloaded by [`MatchedCrate::fetch_manifest`], so the
+/// version can be checked first, e.g. to skip a crate that is already
+/// installed without downloading it.
+#[derive(Debug)]
+pub struct MatchedCrate {
+    client: Arc<dyn Remote>,
+    name: CompactString,
+    crate_url: Url,
+    matched_version: MatchedVersion,
+    auth: Option<RegistryAuth>,
+}
+
+impl MatchedCrate {
+    pub(super) fn new(
+        client: Arc<dyn Remote>,
+        name: &str,
+        crate_url: Url,
+        matched_version: MatchedVersion,
+        auth: Option<&RegistryAuth>,
+    ) -> Self {
+        Self {
+            client,
+            name: name.into(),
+            crate_url,
+            matched_version,
+            auth: auth.cloned(),
+        }
     }
+
+    /// The matched version, as written in the registry index.
+    pub fn version(&self) -> &str {
+        &self.matched_version.version
+    }
+
+    /// Publish time (RFC 3339) of the matched version, if the registry index
+    /// records it.
+    pub fn pubtime(&self) -> Option<&str> {
+        self.matched_version.pubtime.as_deref()
+    }
+
+    /// Download the crate and read its manifest, inferring all its bins.
+    pub async fn fetch_manifest(self) -> Result<Manifest<Meta>> {
+        parse_manifest(
+            self.client,
+            &self.name,
+            self.crate_url,
+            self.matched_version,
+            self.auth.as_ref(),
+        )
+        .await
+    }
+}
+
+/// Get `url` of a registry, with the token of `auth` if any: as it is, like cargo sends it,
+/// neither as `Bearer` nor as `Basic`.
+pub(super) async fn get(
+    client: &dyn Remote,
+    url: Url,
+    auth: Option<&RegistryAuth>,
+) -> Result<Box<dyn Download>> {
+    let authorization = auth.map(|auth| -> (_, &str) { ("Authorization", auth.token()) });
+    client.get(url, authorization.as_slice()).await
+}
+
+pub(super) fn from_json<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+    serde_json::from_slice(body).or_raise_simple_msg("Failed to parse http response body as Json")
 }
 
 /// Return components of crate prefix
 pub(super) fn crate_prefix_components(
     crate_name: &str,
-) -> Result<(CompactString, Option<CompactString>), RegistryError> {
+) -> Result<(CompactString, Option<CompactString>)> {
     let mut chars = crate_name.chars();
 
     match (chars.next(), chars.next(), chars.next(), chars.next()) {
-        (None, None, None, None) => Err(RegistryError::NotFound(crate_name.into())),
+        (None, None, None, None) => bail!(not_found(crate_name)),
         (Some(_), None, None, None) => Ok((CompactString::const_new("1"), None)),
         (Some(_), Some(_), None, None) => Ok((CompactString::const_new("2"), None)),
         (Some(ch), Some(_), Some(_), None) => Ok((
@@ -128,9 +172,17 @@ pub(super) fn render_dl_template(
     dl_template: &str,
     crate_name: &str,
     (c1, c2): &(CompactString, Option<CompactString>),
-    MatchedVersion { version, cksum }: &MatchedVersion,
-) -> Result<String, RegistryError> {
-    let template = Template::parse(dl_template)?;
+    MatchedVersion { version, cksum, .. }: &MatchedVersion,
+) -> Result<String> {
+    let Ok(template) = Template::parse(dl_template) else {
+        // The error quotes the template, so give the one of its redacted version,
+        // unless what is wrong with it is in what was redacted.
+        let redacted = redact_url(dl_template).to_string();
+        Template::parse(&redacted).or_raise_simple_msg("Failed to parse dl config")?;
+        bail!(message!(
+            "Failed to parse dl config `{redacted}`: the mistake is in a redacted part"
+        ));
+    };
     if template.keys().next().is_some() {
         let mut crate_prefix = c1.clone();
         if let Some(c2) = c2 {
@@ -157,13 +209,15 @@ pub(super) fn render_dl_template(
                 }
             }
         }
-        Ok(template.render(&Context {
-            crate_name,
-            crate_lowerprefix: crate_prefix.to_lowercase(),
-            crate_prefix,
-            version,
-            cksum,
-        })?)
+        Ok(template
+            .render(&Context {
+                crate_name,
+                crate_lowerprefix: crate_prefix.to_lowercase(),
+                crate_prefix,
+                version,
+                cksum,
+            })
+            .or_raise_simple_msg("Failed to render dl config")?)
     } else {
         Ok(format!("{dl_template}/{crate_name}/{version}/download"))
     }
@@ -171,26 +225,45 @@ pub(super) fn render_dl_template(
 
 #[derive(Deserialize)]
 pub(super) struct RegistryIndexEntry {
-    vers: CompactString,
-    yanked: bool,
-    cksum: String,
+    pub(super) name: CompactString,
+    pub(super) vers: CompactString,
+    pub(super) yanked: bool,
+    pub(super) cksum: String,
+    pub(super) pubtime: Option<CompactString>,
 }
 
+#[derive(Debug)]
 pub(super) struct MatchedVersion {
     pub(super) version: CompactString,
     /// sha256 checksum encoded in base16
     pub(super) cksum: String,
+    /// Publish time (RFC 3339), if the registry index records it
+    pub(super) pubtime: Option<CompactString>,
 }
 
 impl MatchedVersion {
+    /// Find the highest version of `crate_name` matching `version_req` that
+    /// is not yanked and, if `cutoff` is set, was not published after
+    /// `cutoff`.
     pub(super) fn find(
         it: &mut dyn Iterator<Item = Result<RegistryIndexEntry, JsonError>>,
+        crate_name: &str,
         version_req: &VersionReq,
-    ) -> Result<Self, RegistryError> {
+        cutoff: Option<Timestamp>,
+    ) -> Result<Self> {
         let mut ret = Option::<(Self, Version)>::None;
+        // Highest matching version skipped for being too new
+        let mut too_new = Option::<(Self, Version)>::None;
 
         for res in it {
-            let entry = res.map_err(RegistryError::from)?;
+            let entry = res?;
+
+            // The index is looked up by the lowercase name, so this can be a
+            // crate whose name is spelled differently. Like for cargo, that is
+            // another crate, and its download url has the name as written here.
+            if entry.name != crate_name {
+                bail!(not_found(crate_name));
+            }
 
             if entry.yanked {
                 continue;
@@ -208,23 +281,166 @@ impl MatchedVersion {
                 continue;
             }
 
+            let is_too_new =
+                cutoff.is_some_and(|cutoff| is_too_new(entry.pubtime.as_deref(), cutoff));
+
             let matched = Self {
                 version: num,
                 cksum: entry.cksum,
+                pubtime: entry.pubtime,
             };
 
-            if let Some((_, max_ver)) = &ret {
-                if ver > *max_ver {
-                    ret = Some((matched, ver));
-                }
-            } else {
-                ret = Some((matched, ver));
+            let slot = if is_too_new { &mut too_new } else { &mut ret };
+            if slot.as_ref().is_none_or(|(_, max_ver)| ver > *max_ver) {
+                *slot = Some((matched, ver));
             }
         }
 
-        ret.map(|(num, _)| num)
-            .ok_or_else(|| RegistryError::VersionMismatch {
-                req: version_req.clone(),
-            })
+        match (ret, too_new) {
+            (Some((matched, ver)), too_new) => {
+                if let Some((too_new, _)) = too_new.filter(|(_, too_new_ver)| *too_new_ver > ver) {
+                    info!(
+                        "Skipping version {} published at {}, it is newer than min-publish-age",
+                        too_new.version,
+                        too_new.pubtime.as_deref().unwrap_or_default(),
+                    );
+                }
+                Ok(matched)
+            }
+            (None, Some((too_new, _))) => Err(Exn::from(
+                message!(
+                    "every version matching requirement '{version_req}' is newer than min-publish-age, the latest one {} was published at {}",
+                    too_new.version,
+                    too_new.pubtime.unwrap_or_default(),
+                )
+                .with_help("Wait until the version is old enough, or lower the min-publish-age."),
+            )),
+            (None, None) => bail!(message!(
+                "no version matching requirement '{version_req}'"
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use serde_json::Deserializer as JsonDeserializer;
+
+    use super::*;
+
+    #[test]
+    fn invalid_dl_template_error_hides_credentials() {
+        for dl in [
+            "https://user:fake-secret@example.com/dl/{crate",
+            // The mistake is in the query, which is redacted
+            "https://user:fake-secret@example.com/dl/{crate}?token=fake-secret{",
+        ] {
+            let err = render_dl_template(
+                dl,
+                "foo",
+                &crate_prefix_components("foo").unwrap(),
+                &MatchedVersion {
+                    version: "0.1.0".into(),
+                    cksum: "00".into(),
+                    pubtime: None,
+                },
+            )
+            .unwrap_err();
+            let err = format!("{err} {err:?}");
+            assert!(
+                err.contains("https://<redacted>@example.com/dl/{crate"),
+                "{err}"
+            );
+            assert!(!err.contains("fake-secret"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_matched_version_pubtime() {
+        let index = br#"{"name":"foo","vers":"0.1.0","deps":[],"cksum":"00","features":{},"yanked":false,"pubtime":"2018-06-07T16:11:07Z"}
+{"name":"foo","vers":"0.2.0","deps":[],"cksum":"11","features":{},"yanked":false}
+"#;
+        let find = |req| {
+            MatchedVersion::find(
+                &mut JsonDeserializer::from_slice(index).into_iter(),
+                "foo",
+                &VersionReq::parse(req).unwrap(),
+                None,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            find("=0.1.0").pubtime.as_deref(),
+            Some("2018-06-07T16:11:07Z")
+        );
+        // Older registries may not record a publish time.
+        assert_eq!(find("=0.2.0").pubtime, None);
+    }
+
+    #[test]
+    fn test_matched_version_min_publish_age() {
+        let index = br#"{"name":"foo","vers":"1.0.0","deps":[],"cksum":"00","features":{},"yanked":false,"pubtime":"2026-10-01T00:00:00Z"}
+{"name":"foo","vers":"1.1.0","deps":[],"cksum":"11","features":{},"yanked":false,"pubtime":"2026-11-01T00:00:00Z"}
+{"name":"foo","vers":"1.2.0","deps":[],"cksum":"22","features":{},"yanked":false,"pubtime":"2026-11-10T00:00:00Z"}
+{"name":"foo","vers":"1.3.0","deps":[],"cksum":"33","features":{},"yanked":false,"pubtime":"2026-11-13T00:00:00Z"}
+{"name":"foo","vers":"2.0.0","deps":[],"cksum":"44","features":{},"yanked":false,"pubtime":"2026-11-13T12:00:00Z"}
+{"name":"foo","vers":"0.1.0","deps":[],"cksum":"55","features":{},"yanked":false}
+"#;
+        // 7 days before 2026-11-14
+        let cutoff = Some("2026-11-07T00:00:00Z".parse().unwrap());
+        let find = |req| {
+            MatchedVersion::find(
+                &mut JsonDeserializer::from_slice(index).into_iter(),
+                "foo",
+                &VersionReq::parse(req).unwrap(),
+                cutoff,
+            )
+        };
+
+        // Too new versions are skipped in favour of older matching ones.
+        assert_eq!(find("*").unwrap().version, "1.1.0");
+        assert_eq!(find("^1").unwrap().version, "1.1.0");
+        assert_eq!(find("=1.0.0").unwrap().version, "1.0.0");
+        // Versions without pubtime are not affected.
+        assert_eq!(find("=0.1.0").unwrap().version, "0.1.0");
+
+        // Error out when every matching version is too new, even if it is
+        // requested explicitly, reporting the latest one.
+        assert_eq!(
+            find("^1.2").err().unwrap().to_string(),
+            "every version matching requirement '^1.2' is newer than min-publish-age, the latest one 1.3.0 was published at 2026-11-13T00:00:00Z"
+        );
+        assert!(
+            find("=2.0.0")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("the latest one 2.0.0 was published")
+        );
+        assert_eq!(
+            find("=3.0.0").err().unwrap().to_string(),
+            "no version matching requirement '=3.0.0'"
+        );
+    }
+
+    #[test]
+    fn test_matched_version_name_differs_in_case() {
+        let index = br#"{"name":"ripgrep","vers":"14.1.1","deps":[],"cksum":"00","features":{},"yanked":false}
+"#;
+        let find = |name| {
+            MatchedVersion::find(
+                &mut JsonDeserializer::from_slice(index).into_iter(),
+                name,
+                &VersionReq::STAR,
+                None,
+            )
+        };
+
+        assert_eq!(find("ripgrep").unwrap().version, "14.1.1");
+        assert_eq!(
+            find("Ripgrep").err().unwrap().to_string(),
+            "Ripgrep is not found"
+        );
     }
 }

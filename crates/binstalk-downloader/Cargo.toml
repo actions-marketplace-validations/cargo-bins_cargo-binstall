@@ -3,13 +3,20 @@ name = "binstalk-downloader"
 description = "The binstall toolkit for downloading and extracting file"
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/binstalk-downloader"
-version = "0.14.0"
-rust-version = "1.79.0"
+version = "0.17.0"
+rust-version = "1.95.0"
 authors = ["ryan <ryan@kurte.nz>"]
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
+astral_async_zip = { version = "0.0.24", features = [
+    "deflate-read",
+    "deflate64-read",
+    "bzip2-read",
+    "zstd-read",
+    "xz-read",
+] }
 async-trait = "0.1.88"
 async-compression = { version = "0.4.29", features = [
     "gzip",
@@ -18,23 +25,16 @@ async-compression = { version = "0.4.29", features = [
     "bzip2",
     "tokio",
 ] }
-binstalk-types = { version = "0.10.8", path = "../binstalk-types" }
+base64 = "0.23.1"
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
 bytes = "1.11.1"
 bzip2 = "0.6.0"
-cfg-if = "1"
 compact_str = "0.10.0"
 flate2 = { version = "1.1.8", default-features = false }
-futures-util = "0.3.30"
-futures-io = "0.3.30"
+futures-util = { version = "0.3.30", features = ["io"] }
 httpdate = "1.0.2"
-normalize-path = { version = "0.2.2", path = "../normalize-path" }
-rc-zip-sync = { version = "4.3.5", features = [
-    "deflate",
-    "bzip2",
-    "deflate64",
-    "lzma",
-    "zstd",
-] }
+normalize-path = { version = "0.2.3", path = "../normalize-path" }
+percent-encoding = "2.3.2"
 reqwest = { version = "0.13.1", features = [
     "http2",
     "charset",
@@ -42,18 +42,11 @@ reqwest = { version = "0.13.1", features = [
     "stream",
     "zstd",
     "gzip",
-    "brotli",
     "deflate",
     "socks",
 ], default-features = false }
-serde = { version = "1.0.163", features = ["derive"], optional = true }
-serde_json = { version = "1.0.149", optional = true }
-# Use a fork here since we need PAX support, but the upstream
-# does not hav the PR merged yet.
-#
-#tar = "0.4.38"
-tar = { package = "binstall-tar", version = "0.4.39" }
-tempfile = "3.5.0"
+simple-git = { version = "0.3.4", optional = true, default-features = false }
+tar-framing = "0.0.21"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
     "macros",
@@ -61,15 +54,22 @@ tokio = { version = "1.52.3", features = [
     "sync",
     "time",
     "fs",
+    "io-util",
 ], default-features = false }
-astral-tokio-tar = "0.7.0"
-tokio-util = { version = "0.7.18", features = ["io"] }
+tokio-util = { version = "0.7.18", features = ["io", "compat"] }
 tracing = "0.1.43"
 hickory-resolver = { version = "0.26.1", optional = true, features = [
-    "dnssec-ring",
+    "dnssec-aws-lc-rs",
 ] }
 once_cell = { version = "1.18.0", optional = true }
+rustls-crate = { package = "rustls", version = "0.23.49", default-features = false, optional = true }
+# Splits PEM bundles, keeping the DER for DoT. reqwest parses with it too.
+rustls-pki-types = { version = "1.14.0", optional = true }
+# The same version as reqwest, for the same DoT and HTTPS certificate checks.
+rustls-platform-verifier = { version = "0.7.1", optional = true }
 url = "2.5.8"
+winnow = "1.0.5"
+zeroize = "1.9.1"
 
 liblzma = "0.4"
 
@@ -94,9 +94,9 @@ pkg-config = ["zstd/pkg-config"]
 zlib-ng = ["flate2/zlib-ng"]
 zlib-rs = ["flate2/zlib-rs"]
 
-# Dummy feature, enabled if rustls or native-tls is enabled.
-# Used to avoid compilation error when no feature is enabled.
-__tls = []
+# Enabled if rustls or native-tls is enabled, for the code both share,
+# and to avoid a compilation error when neither is enabled.
+__tls = ["rustls-pki-types"]
 
 rustls = [
     "__tls",
@@ -104,11 +104,14 @@ rustls = [
     "reqwest/rustls",
 
     # Enable the following features only if hickory-resolver is enabled.
-    "hickory-resolver?/tls-ring",
+    "hickory-resolver?/tls-aws-lc-rs",
     # hickory-resolver currently supports https with rustls
-    "hickory-resolver?/https-ring",
-    "hickory-resolver?/quic-ring",
-    "hickory-resolver?/h3-ring",
+    "hickory-resolver?/https-aws-lc-rs",
+    "hickory-resolver?/quic-aws-lc-rs",
+    "hickory-resolver?/h3-aws-lc-rs",
+    # DoT trusts the same roots as reqwest, with the same verifier.
+    "rustls-crate",
+    "rustls-platform-verifier",
 ]
 native-tls = ["__tls", "native-tls-crate", "reqwest/native-tls"]
 
@@ -128,16 +131,52 @@ zstd-thin = ["zstd/thin"]
 
 cross-lang-fat-lto = ["zstd/fat-lto"]
 
-json = ["serde", "serde_json"]
+# `Remote::git` of `remote::Client`
+git = ["dep:simple-git"]
+# Inflates git objects with sirocco, about 1.5x faster than zlib-rs, for
+# about 96 KB more binary (`simple-git/git-max-perf-safe` adds nothing yet).
+git-max-perf = ["git", "simple-git/git-max-perf-safe", "simple-git/zlib-sirocco", "zlib-rs"]
+
+# A local HTTP server for the tests of this crate and the ones using it, in
+# `binstalk_downloader::test_server`, and a `Remote` in memory in
+# `binstalk_downloader::fake_remote`. Not for use outside of tests.
+__test-server = ["tokio/net", "tokio/io-util"]
 
 [target."cfg(unix)".dependencies]
 resolv-conf = { version = "0.7.6", optional = true }
 
 [target."cfg(windows)".dependencies]
-netdev = { version = "0.46.0", optional = true }
+netdev = { version = "0.48.0", optional = true }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+] }
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(reqwest_unstable)'] }
+
+[dev-dependencies]
+binstalk = { path = "../binstalk", default-features = false }
+tokio = { version = "1.52.3", features = [
+    "test-util",
+    "macros",
+    "rt",
+    "net",
+    "io-util",
+], default-features = false }
+tar = "0.4.45"
+# What binstall read tar archives with before, to check against.
+binstall-tar = "0.4.42"
+time = "0.3.55"
+tracing-subscriber = { version = "0.3.23", features = ["fmt"], default-features = false }
+zip = { version = "9.10.0", default-features = false, features = [
+    "deflate-flate2",
+    "bzip2",
+    "zstd",
+    "xz",
+] }
+tempfile = "3.5.0"

@@ -5,43 +5,148 @@
 //! Binstall reads from them to be compatible with `cargo-install`'s behavior.
 
 use std::{
-    collections::{btree_map::Entry as BTreeMapEntry, BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry as BTreeMapEntry},
     fs::File,
     io, mem,
     path::{Path, PathBuf},
 };
 
+use binstalk_types::{
+    errors::{Result, ResultExt, bail},
+    fs::Fs,
+    message,
+};
 use compact_str::CompactString;
-use fs_lock::FileLock;
 use home::cargo_home;
-use merge::Merge;
-use miette::Diagnostic;
 use normalize_path::NormalizePath;
-use serde::Deserialize;
-use thiserror::Error;
+use serde::{Deserialize, Deserializer};
 
-#[derive(Clone, Debug, Deserialize, Merge)]
+/// Merge a lower-precedence config into `self`.
+///
+/// Values already present in `self` always win; `other` only fills in what is
+/// missing. Impls destructure `other` exhaustively so adding a field without
+/// deciding how it merges is a compile error.
+trait Merge {
+    fn merge(&mut self, other: Self);
+}
+
+fn overwrite_none<T>(left: &mut Option<T>, right: Option<T>) {
+    if left.is_none() {
+        *left = right;
+    }
+}
+
+fn merge_option<T: Merge>(left: &mut Option<T>, right: Option<T>) {
+    match (left.as_mut(), right) {
+        (None, right) => *left = right,
+        (Some(_), None) => (),
+        (Some(left), Some(right)) => left.merge(right),
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Install {
     /// `cargo install` destination directory
-    #[merge(strategy = merge::option::overwrite_none)]
     pub root: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Deserialize, Merge)]
+impl Merge for Install {
+    fn merge(&mut self, other: Self) {
+        let Self { root } = other;
+        overwrite_none(&mut self.root, root);
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Http {
     /// HTTP proxy in libcurl format: "host:port"
     ///
     /// env: CARGO_HTTP_PROXY or HTTPS_PROXY or https_proxy or http_proxy
-    #[merge(strategy = merge::option::overwrite_none)]
     pub proxy: Option<CompactString>,
     /// timeout for each HTTP request, in seconds
     ///
     /// env: CARGO_HTTP_TIMEOUT or HTTP_TIMEOUT
-    #[merge(strategy = merge::option::overwrite_none)]
     pub timeout: Option<u64>,
     /// path to Certificate Authority (CA) bundle
-    #[merge(strategy = merge::option::overwrite_none)]
+    ///
+    /// env: CARGO_HTTP_CAINFO
     pub cainfo: Option<PathBuf>,
+    /// The minimum TLS version, e.g. `tlsv1.2` or `default`
+    ///
+    /// env: CARGO_HTTP_SSL_VERSION
+    #[serde(default, rename = "ssl-version", deserialize_with = "min_ssl_version")]
+    pub min_ssl_version: Option<CompactString>,
+}
+
+impl Merge for Http {
+    fn merge(&mut self, other: Self) {
+        let Self {
+            proxy,
+            timeout,
+            cainfo,
+            min_ssl_version,
+        } = other;
+        overwrite_none(&mut self.proxy, proxy);
+        overwrite_none(&mut self.timeout, timeout);
+        overwrite_none(&mut self.cainfo, cainfo);
+        overwrite_none(&mut self.min_ssl_version, min_ssl_version);
+    }
+}
+
+/// `ssl-version` is either a version, which is the minimum, or a table.
+fn min_ssl_version<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CompactString>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SslVersion {
+        Min(CompactString),
+        Range { min: Option<CompactString> },
+    }
+
+    SslVersion::deserialize(deserializer).map(|version| match version {
+        SslVersion::Min(min) => Some(min),
+        SslVersion::Range { min } => min,
+    })
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Net {
+    /// how many times to retry a request that failed with a network error
+    ///
+    /// env: CARGO_NET_RETRY
+    pub retry: Option<u32>,
+}
+
+impl Merge for Net {
+    fn merge(&mut self, other: Self) {
+        let Self { retry } = other;
+        overwrite_none(&mut self.retry, retry);
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Build {
+    /// number of parallel jobs
+    ///
+    /// env: CARGO_BUILD_JOBS
+    pub jobs: Option<Jobs>,
+}
+
+impl Merge for Build {
+    fn merge(&mut self, other: Self) {
+        let Self { jobs } = other;
+        overwrite_none(&mut self.jobs, jobs);
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Jobs {
+    /// A negative number is added to the number of CPUs.
+    Number(i32),
+    /// Cargo only accepts `default`, the number of CPUs.
+    String(CompactString),
 }
 
 #[derive(Eq, PartialEq, Debug, Deserialize)]
@@ -55,16 +160,26 @@ pub enum Env {
     },
 }
 
-#[derive(Debug, Deserialize, Merge)]
+#[derive(Debug, Deserialize)]
 pub struct Registry {
-    #[merge(strategy = merge::option::overwrite_none)]
     pub index: Option<CompactString>,
     #[serde(rename = "replace-with")]
-    #[merge(strategy = merge::option::overwrite_none)]
     pub replace_with: Option<CompactString>,
     #[serde(rename = "credential-provider")]
-    #[merge(strategy = merge::option::overwrite_none)]
     pub credential_provider: Option<CredentialProvider>,
+}
+
+impl Merge for Registry {
+    fn merge(&mut self, other: Self) {
+        let Self {
+            index,
+            replace_with,
+            credential_provider,
+        } = other;
+        overwrite_none(&mut self.index, index);
+        overwrite_none(&mut self.replace_with, replace_with);
+        overwrite_none(&mut self.credential_provider, credential_provider);
+    }
 }
 
 type GlobalCredentialProviders = Option<VecDeque<CompactString>>;
@@ -84,16 +199,29 @@ fn merge_global_credential_providers(
     }
 }
 
-#[derive(Debug, Deserialize, Merge)]
+#[derive(Debug, Deserialize)]
 pub struct DefaultRegistry {
-    #[merge(strategy = merge::option::overwrite_none)]
     pub default: Option<CompactString>,
     #[serde(rename = "credential-provider")]
-    #[merge(strategy = merge::option::overwrite_none)]
     pub credential_provider: Option<CredentialProvider>,
     #[serde(rename = "global-credential-providers")]
-    #[merge(strategy = merge_global_credential_providers)]
     pub global_credential_providers: GlobalCredentialProviders,
+}
+
+impl Merge for DefaultRegistry {
+    fn merge(&mut self, other: Self) {
+        let Self {
+            default,
+            credential_provider,
+            global_credential_providers,
+        } = other;
+        overwrite_none(&mut self.default, default);
+        overwrite_none(&mut self.credential_provider, credential_provider);
+        merge_global_credential_providers(
+            &mut self.global_credential_providers,
+            global_credential_providers,
+        );
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -136,12 +264,18 @@ impl IncludedConfig {
         }
     }
 
-    fn open(&self) -> io::Result<Option<FileLock>> {
-        let path = self.path().canonicalize()?;
+    /// The file and its canonicalized path.
+    fn open(&self, fs: &dyn Fs) -> Result<Option<(File, PathBuf)>> {
+        let file = fs
+            .canonicalize(self.path())
+            .and_then(|path| Ok((fs.open(&path)?, path)));
 
-        match File::open(&path) {
+        match file {
             Err(err) if err.kind() == io::ErrorKind::NotFound && self.optional() => Ok(None),
-            res => Ok(Some(FileLock::new_shared(res?)?.set_file_path(path))),
+            res => res.map(Some).or_raise_msg(format_args!(
+                "Failed to open the included config {}",
+                self.path().display()
+            )),
         }
     }
 }
@@ -163,27 +297,49 @@ fn merge_btreemap_recursive<K: Ord, V: Merge>(left: &mut BTreeMap<K, V>, right: 
     }
 }
 
-#[derive(Debug, Default, Deserialize, Merge)]
+#[derive(Debug, Default, Deserialize)]
 #[non_exhaustive]
 pub struct Config {
-    #[merge(strategy = merge::option::recurse)]
     pub install: Option<Install>,
-    #[merge(strategy = merge::option::recurse)]
     pub http: Option<Http>,
+    pub net: Option<Net>,
+    pub build: Option<Build>,
     #[serde(default)]
-    #[merge(strategy = merge_btreemap)]
     pub env: BTreeMap<CompactString, Env>,
     #[serde(default)]
-    #[merge(strategy = merge_btreemap_recursive)]
     pub registries: BTreeMap<CompactString, Registry>,
-    #[merge(strategy = merge::option::recurse)]
     pub registry: Option<DefaultRegistry>,
     #[serde(default)]
-    #[merge(skip)]
     pub include: Vec<IncludedConfig>,
     #[serde(default, rename = "credential-alias")]
-    #[merge(strategy = merge_btreemap)]
     pub credential_alias: BTreeMap<CompactString, CredentialProvider>,
+}
+
+impl Config {
+    /// Merge `other` into `self`; values already in `self` take precedence.
+    ///
+    /// `other.include` is ignored: includes are resolved by the loader.
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            install,
+            http,
+            net,
+            build,
+            env,
+            registries,
+            registry,
+            include: _,
+            credential_alias,
+        } = other;
+        merge_option(&mut self.install, install);
+        merge_option(&mut self.http, http);
+        merge_option(&mut self.net, net);
+        merge_option(&mut self.build, build);
+        merge_btreemap(&mut self.env, env);
+        merge_btreemap_recursive(&mut self.registries, registries);
+        merge_option(&mut self.registry, registry);
+        merge_btreemap(&mut self.credential_alias, credential_alias);
+    }
 }
 
 fn join_if_relative(path: Option<&mut PathBuf>, dir: &Path) {
@@ -194,22 +350,22 @@ fn join_if_relative(path: Option<&mut PathBuf>, dir: &Path) {
 }
 
 fn iterate_reverse_preorder(
+    fs: &dyn Fs,
     mut stack: Vec<IncludedConfig>,
-    mut load_config: impl FnMut(
-        &mut dyn io::Read,
-        &Path,
-    ) -> Result<Vec<IncludedConfig>, ConfigLoadError>,
-) -> Result<(), ConfigLoadError> {
+    mut load_config: impl FnMut(&mut dyn io::Read, &Path) -> Result<Vec<IncludedConfig>>,
+) -> Result<()> {
     // stack invariant: higher precedence config is the first out
     let mut visited_path = HashSet::new();
 
     while let Some(config_path) = stack.pop() {
-        let Some(file) = config_path.open()? else {
+        let Some((mut file, path)) = config_path.open(fs)? else {
             continue;
         };
 
-        let path = file.get_file_path().unwrap(); // canonicalized path
-        let parent = config_path.path().parent().unwrap(); // original path
+        // Original path, normalized so that `parent()` of it, which relative
+        // paths in the config are relative to, is not taken lexically on a
+        // `..`, e.g. of `include = ["../extra.toml"]`.
+        let parent = config_path.path().parent().unwrap().normalize();
 
         // Use the absolute, canonicalized path (expanded symlink) to track the
         // content of the config being loaded, and use the normalized parent
@@ -218,49 +374,54 @@ fn iterate_reverse_preorder(
         //
         // Even if one config file has two symlinks, the content might be different
         // if relative path is present.
-        if !visited_path.insert((path.to_owned(), parent.normalize())) {
-            return Err(ConfigLoadError::DeadLoopInLoading {
-                path: path.into(),
-                parent: parent.into(),
-            });
+        if !visited_path.insert((path.clone(), parent.clone())) {
+            bail!(message!(
+                "Detect deadloop in toml at `{}` with parent `{}`",
+                path.display(),
+                parent.display()
+            ));
         }
 
-        stack.extend(load_config(&mut (&file), parent)?);
+        stack.extend(load_config(&mut file, &parent)?);
     }
 
     Ok(())
 }
 
 impl Config {
-    pub fn default_path() -> Result<PathBuf, ConfigLoadError> {
+    pub fn default_path() -> Result<PathBuf> {
         Ok(cargo_home()?.join("config.toml"))
     }
 
-    pub fn load() -> Result<Self, ConfigLoadError> {
-        Self::load_from_path(Self::default_path()?)
+    pub fn load(fs: &dyn Fs) -> Result<Self> {
+        Self::load_from_path(fs, Self::default_path()?)
     }
 
-    fn load_from_reader_inner(
-        reader: &mut dyn io::Read,
-        dir: &Path,
-    ) -> Result<Self, ConfigLoadError> {
+    fn load_from_reader_inner(reader: &mut dyn io::Read, dir: &Path) -> Result<Self> {
         let mut vec = Vec::new();
         reader.read_to_end(&mut vec)?;
 
         if vec.is_empty() {
             Ok(Default::default())
         } else {
-            let mut config: Config = toml_edit::de::from_slice(&vec)?;
+            let mut config: Config = toml::from_slice(&vec)?;
+
+            // As in Cargo, paths are relative to the parent of the dir the
+            // config file is in, i.e. of `.cargo`. Only `include` is relative
+            // to the dir itself. A bare `install.root` such as `tools` is still
+            // cwd-relative in Cargo (deprecated), we follow its future behavior.
+            let base = dir.parent().unwrap_or(dir);
+
             join_if_relative(
                 config
                     .install
                     .as_mut()
                     .and_then(|install| install.root.as_mut()),
-                dir,
+                base,
             );
             join_if_relative(
                 config.http.as_mut().and_then(|http| http.cainfo.as_mut()),
-                dir,
+                base,
             );
             for env in config.env.values_mut() {
                 let Env::WithOptions {
@@ -273,7 +434,7 @@ impl Config {
                 };
                 let path = Path::new(&value);
                 if path.is_relative() {
-                    *value = dir.join(path).to_string_lossy().into();
+                    *value = base.join(path).to_string_lossy().into();
                 }
             }
 
@@ -286,17 +447,13 @@ impl Config {
     }
 
     /// * `dir` - path to the dir where the config.toml is located.
-    ///   For relative path in the config, `Config::load_from_reader`
-    ///   will join the `dir` and the relative path to form the final
-    ///   path.
-    pub fn load_from_reader<R: io::Read>(
-        mut reader: R,
-        dir: &Path,
-    ) -> Result<Self, ConfigLoadError> {
-        fn inner(reader: &mut dyn io::Read, dir: &Path) -> Result<Config, ConfigLoadError> {
+    ///   As in Cargo, a relative path in the config is relative to the
+    ///   parent of `dir`, except for `include`, which is relative to `dir`.
+    pub fn load_from_reader<R: io::Read>(fs: &dyn Fs, mut reader: R, dir: &Path) -> Result<Self> {
+        fn inner(fs: &dyn Fs, reader: &mut dyn io::Read, dir: &Path) -> Result<Config> {
             let mut root_config = Config::load_from_reader_inner(reader, dir)?;
 
-            iterate_reverse_preorder(mem::take(&mut root_config.include), |file, parent| {
+            iterate_reverse_preorder(fs, mem::take(&mut root_config.include), |file, parent| {
                 let mut config = Config::load_from_reader_inner(file, parent)?;
                 let includes = mem::take(&mut config.include);
                 root_config.merge(config);
@@ -306,23 +463,19 @@ impl Config {
             Ok(root_config)
         }
 
-        inner(&mut reader, dir)
+        inner(fs, &mut reader, dir)
     }
 
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigLoadError> {
-        fn inner(path: &Path) -> Result<Config, ConfigLoadError> {
-            match File::open(path) {
-                Ok(file) => {
-                    let file = FileLock::new_shared(file)?.set_file_path(path);
-                    // Any regular file must have a parent dir
-                    Config::load_from_reader(file, path.parent().unwrap())
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
-                Err(err) => Err(err.into()),
+    pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
+        fn inner(fs: &dyn Fs, path: &Path) -> Result<Config> {
+            match fs.open_if_exists(path)? {
+                // Any regular file must have a parent dir
+                Some(file) => Config::load_from_reader(fs, file, path.parent().unwrap()),
+                None => Ok(Default::default()),
             }
         }
 
-        inner(path.as_ref())
+        inner(fs, path.as_ref())
     }
 
     pub fn get_registry_index(&self, name: &str) -> Option<&str> {
@@ -346,38 +499,15 @@ impl Config {
     }
 }
 
-#[derive(Debug, Diagnostic, Error)]
-#[non_exhaustive]
-pub enum ConfigLoadError {
-    #[error("I/O Error: {0}")]
-    Io(#[from] io::Error),
-
-    #[error("Failed to deserialize toml: {0}")]
-    TomlParse(Box<toml_edit::de::Error>),
-
-    #[error("Detect deadloop in toml at `{path}` with parent `{parent}`")]
-    DeadLoopInLoading { path: Box<Path>, parent: Box<Path> },
-}
-
-impl From<toml_edit::de::Error> for ConfigLoadError {
-    fn from(e: toml_edit::de::Error) -> Self {
-        ConfigLoadError::TomlParse(Box::new(e))
-    }
-}
-
-impl From<toml_edit::TomlError> for ConfigLoadError {
-    fn from(e: toml_edit::TomlError) -> Self {
-        ConfigLoadError::TomlParse(Box::new(e.into()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use binstalk::fs::NativeFs;
+    use binstalk_types::errors::FrameExt;
 
     use std::{io::Cursor, path::MAIN_SEPARATOR};
 
-    use compact_str::{format_compact, ToCompactString};
+    use compact_str::{ToCompactString, format_compact};
 
     const CONFIG: &str = r#"
 [env]
@@ -385,7 +515,7 @@ mod tests {
 ENV_VAR_NAME = "value"
 # Set even if already present in environment
 ENV_VAR_NAME_2 = { value = "value", force = true }
-# Value is relative to .cargo directory containing `config.toml`, make absolute
+# Value is relative to the parent of the .cargo directory containing `config.toml`, make absolute
 ENV_VAR_NAME_3 = { value = "relative-path", relative = true }
 
 [http]
@@ -393,6 +523,13 @@ debug = false               # HTTP debugging
 proxy = "host:port"         # HTTP proxy in libcurl format
 timeout = 30                # timeout for each HTTP request, in seconds
 cainfo = "cert.pem"         # path to Certificate Authority (CA) bundle
+ssl-version.min = "tlsv1.3" # minimum TLS version
+
+[net]
+retry = 5                   # network retries
+
+[build]
+jobs = -1                   # number of parallel jobs, defaults to # of CPUs
 
 [install]
 root = "/some/path"         # `cargo install` destination directory
@@ -411,8 +548,72 @@ custom = ["cargo-credential-example", "--account", "test"]
     "#;
 
     #[test]
+    fn test_relative_install_root_and_include() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let cargo_home = home.join(".cargo");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::write(
+            cargo_home.join("config.toml"),
+            "include = ['extra.toml', '../outside.toml']\n[install]\nroot = 'tools'\n",
+        )
+        .unwrap();
+        // `include` is relative to the dir of the config file itself.
+        std::fs::write(
+            cargo_home.join("extra.toml"),
+            "[http]\ncainfo = 'cert.pem'\n",
+        )
+        .unwrap();
+        // Paths in a file included from another dir are relative to the
+        // parent of that dir.
+        std::fs::write(
+            home.join("outside.toml"),
+            "[env]\nX = { value = 'x', relative = true }\n",
+        )
+        .unwrap();
+
+        let config =
+            Config::load_from_path(&NativeFs::default(), cargo_home.join("config.toml")).unwrap();
+
+        assert_eq!(config.install.unwrap().root.unwrap(), home.join("tools"));
+        assert_eq!(config.http.unwrap().cainfo.unwrap(), home.join("cert.pem"));
+        assert_eq!(
+            config.env.get("X").unwrap(),
+            &Env::WithOptions {
+                value: dir.path().join("x").to_string_lossy().into(),
+                force: None,
+                relative: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn test_missing_include() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let load = |include| {
+            Config::load_from_reader(
+                &NativeFs::default(),
+                Cursor::new(format!("include = [{include}]\n[net]\nretry = 5\n")),
+                dir.path(),
+            )
+        };
+
+        let config = load("{ path = 'missing.toml', optional = true }").unwrap();
+        assert_eq!(config.net.unwrap().retry, Some(5));
+
+        let err = load("'missing.toml'").unwrap_err();
+        assert!(err.display_chain().to_string().contains("missing.toml"));
+    }
+
+    #[test]
     fn test_loading() {
-        let config = Config::load_from_reader(Cursor::new(&CONFIG), Path::new("root")).unwrap();
+        // Relative paths are relative to the parent of the `.cargo` dir.
+        let config = Config::load_from_reader(
+            &NativeFs::default(),
+            Cursor::new(&CONFIG),
+            &Path::new("root").join(".cargo"),
+        )
+        .unwrap();
 
         assert_eq!(
             config.install.unwrap().root.as_deref().unwrap(),
@@ -423,6 +624,9 @@ custom = ["cargo-credential-example", "--account", "test"]
         assert_eq!(http.proxy.unwrap(), CompactString::const_new("host:port"));
         assert_eq!(http.timeout.unwrap(), 30);
         assert_eq!(http.cainfo.unwrap(), Path::new("root").join("cert.pem"));
+        assert_eq!(http.min_ssl_version.as_deref(), Some("tlsv1.3"));
+        assert_eq!(config.net.unwrap().retry, Some(5));
+        assert_eq!(config.build.unwrap().jobs, Some(Jobs::Number(-1)));
 
         let env = config.env;
         assert_eq!(env.len(), 3);
@@ -494,10 +698,11 @@ custom = ["cargo-credential-example", "--account", "test"]
     #[test]
     fn test_merge_config() {
         let mut config = Config {
-            // Omit include and http as they use prebuilt strategy
+            // Covered by test_merge_install_http_include
             install: None,
             http: None,
-            // Skipped during merge
+            net: None,
+            build: None,
             include: Vec::new(),
             // Same strategy as env
             credential_alias: BTreeMap::new(),
@@ -533,6 +738,8 @@ custom = ["cargo-credential-example", "--account", "test"]
         config.merge(Config {
             install: None,
             http: None,
+            net: None,
+            build: None,
             include: Vec::new(),
             credential_alias: BTreeMap::new(),
 
@@ -614,6 +821,94 @@ custom = ["cargo-credential-example", "--account", "test"]
                 .into_iter()
                 .map(CompactString::new)
                 .collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn test_merge_install_http_include() {
+        let mut config = Config {
+            install: None,
+            http: Some(Http {
+                proxy: Some(CompactString::new("left:1")),
+                timeout: None,
+                cainfo: None,
+                min_ssl_version: None,
+            }),
+            include: vec![IncludedConfig::Path(PathBuf::from("left.toml"))],
+            ..Default::default()
+        };
+        config.merge(Config {
+            install: Some(Install {
+                root: Some(PathBuf::from("/right")),
+            }),
+            http: Some(Http {
+                proxy: Some(CompactString::new("right:2")),
+                timeout: Some(7),
+                cainfo: Some(PathBuf::from("right.pem")),
+                min_ssl_version: Some(CompactString::new("tlsv1.3")),
+            }),
+            net: Some(Net { retry: Some(3) }),
+            build: Some(Build {
+                jobs: Some(Jobs::Number(2)),
+            }),
+            include: vec![IncludedConfig::Path(PathBuf::from("right.toml"))],
+            ..Default::default()
+        });
+
+        // `None` on the left is filled in wholesale.
+        assert_eq!(
+            config.install.unwrap().root.as_deref(),
+            Some(Path::new("/right"))
+        );
+        assert_eq!(config.net.unwrap().retry, Some(3));
+        assert_eq!(config.build.unwrap().jobs, Some(Jobs::Number(2)));
+
+        // `Some` on both sides merges field by field, left winning.
+        let http = config.http.unwrap();
+        assert_eq!(http.proxy.as_deref(), Some("left:1"));
+        assert_eq!(http.timeout, Some(7));
+        assert_eq!(http.cainfo.as_deref(), Some(Path::new("right.pem")));
+        assert_eq!(http.min_ssl_version.as_deref(), Some("tlsv1.3"));
+
+        // `include` is never merged.
+        assert_eq!(
+            config
+                .include
+                .iter()
+                .map(IncludedConfig::path)
+                .collect::<Vec<_>>(),
+            [Path::new("left.toml")]
+        );
+    }
+
+    #[test]
+    fn test_default_jobs() {
+        let config = Config::load_from_reader(
+            &NativeFs::default(),
+            &b"build.jobs = 'default'"[..],
+            Path::new(""),
+        );
+        assert_eq!(
+            config.unwrap().build.unwrap().jobs,
+            Some(Jobs::String(CompactString::const_new("default")))
+        );
+    }
+
+    /// As in Cargo, `ssl-version` tables are merged: one with only a `max`
+    /// doesn't hide the `min` of a lower-precedence config.
+    #[test]
+    fn test_merge_ssl_version_tables() {
+        let load = |config: &str| {
+            Config::load_from_reader(&NativeFs::default(), config.as_bytes(), Path::new(""))
+                .unwrap()
+        };
+
+        let mut config = load("[http]\nssl-version.max = 'tlsv1.3'");
+        config.merge(load("[http]\nssl-version.min = 'tlsv1.3'"));
+
+        assert_eq!(
+            config.http.unwrap().min_ssl_version.as_deref(),
+            Some("tlsv1.3")
         );
     }
 }

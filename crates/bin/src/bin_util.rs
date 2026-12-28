@@ -3,53 +3,60 @@ use std::{
     time::Duration,
 };
 
-use binstalk::{errors::BinstallError, helpers::tasks::AutoAbortJoinHandle};
-use miette::Result;
+use binstalk::{
+    errors::{Error, Exit, IoResultExt, Result, exit_code},
+    fs::NativeFs,
+    helpers::tasks::AutoAbortJoinHandle,
+};
+use binstalk_downloader::remote::is_hickory_dns_error;
 use tokio::runtime::Runtime;
 use tracing::{error, info, warn};
 
-use crate::signal::cancel_on_user_sig_term;
+use crate::{report::report, signal::cancel_on_user_sig_term};
 
 pub enum MainExit {
     Success(Option<Duration>),
-    Error(BinstallError),
-    Report(miette::Report),
+    Error(Error),
 }
 
 impl Termination for MainExit {
     fn report(self) -> ExitCode {
-        let (code, err) = match self {
+        match self {
             Self::Success(spent) => {
                 if let Some(spent) = spent {
                     info!("Done in {spent:?}");
                 }
-                return ExitCode::SUCCESS;
+                ExitCode::SUCCESS
             }
             Self::Error(err) => {
-                let code = err.exit_code();
-                let Some(report) = err.get_report() else {
+                let code = exit_code(&err);
+
+                if err.downcast_ref::<Exit>() == Some(&Exit::UserAbort) {
                     warn!("Installation cancelled");
                     return code;
-                };
-                (code, report)
+                }
+
+                error!("Fatal error:");
+                println!("{:?}", report(&err));
+
+                if is_hickory_dns_error(err.frame()) {
+                    println!(
+                        "The built-in hickory-dns resolver could not resolve a hostname. If other programs \
+                        on this machine can, retry with `--dns system` (or `BINSTALL_DNS=system`) to use \
+                        the operating system's resolver instead."
+                    );
+                }
+
+                code
             }
-            Self::Report(err) => (ExitCode::from(16), err),
-        };
-
-        error!("Fatal error:");
-        println!("{err:?}");
-
-        code
+        }
     }
 }
 
 impl MainExit {
     pub fn new(res: Result<()>, done: Option<Duration>) -> Self {
-        res.map(|()| MainExit::Success(done)).unwrap_or_else(|err| {
-            err.downcast::<BinstallError>()
-                .map(MainExit::Error)
-                .unwrap_or_else(MainExit::Report)
-        })
+        res.map(|()| MainExit::Success(done))
+            .unwrap_or_else(MainExit::Error)
     }
 }
 
@@ -59,14 +66,17 @@ impl MainExit {
 /// It will cancel the future if user requested cancellation
 /// via signal.
 pub fn run_tokio_main(
-    f: impl FnOnce() -> Result<Option<AutoAbortJoinHandle<Result<()>>>>,
+    f: impl FnOnce(NativeFs) -> Result<Option<AutoAbortJoinHandle<Result<()>>>>,
 ) -> Result<()> {
-    let rt = Runtime::new().map_err(BinstallError::from)?;
+    let rt = Runtime::new().or_raise_io()?;
     let _guard = rt.enter();
 
-    if let Some(handle) = f()? {
-        rt.block_on(cancel_on_user_sig_term(handle))?
-    } else {
-        Ok(())
+    let fs = NativeFs::default();
+    // Dropped before the runtime, which waits for its blocking tasks.
+    let _cancel = fs.cancel_on_drop();
+
+    match f(fs)? {
+        Some(handle) => rt.block_on(cancel_on_user_sig_term(handle)).flatten(),
+        None => Ok(()),
     }
 }

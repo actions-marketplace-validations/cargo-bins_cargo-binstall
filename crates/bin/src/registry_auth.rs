@@ -9,7 +9,7 @@ use binstalk_manifests::{
     cargo_config::{Config as CargoConfig, CredentialProvider},
     cargo_credentials::Credentials,
 };
-use binstalk_types::SecretString;
+use binstalk_types::{SecretString, fs::Fs};
 use compact_str::CompactString;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,7 +18,7 @@ enum SupportedRegistryCredentialProvider {
     CargoTokenFromStdout(Vec<CompactString>),
 }
 
-fn normalize_registry_name(value: &str) -> String {
+pub(crate) fn normalize_registry_name(value: &str) -> String {
     value
         .chars()
         .map(|ch| match ch {
@@ -85,12 +85,16 @@ pub(crate) fn get_registry_env_var(name: &str, suffix: &str) -> Option<String> {
     let normalized_name = normalize_registry_name(name);
     let suffix = format!("_{}", suffix.to_ascii_uppercase());
 
-    env::vars().find_map(|(key, value)| {
+    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
+    env::vars_os().find_map(|(key, value)| {
         let registry_name = key
+            .to_str()?
             .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix(&suffix)?;
 
-        (normalize_registry_name(registry_name) == normalized_name).then_some(value)
+        (normalize_registry_name(registry_name) == normalized_name)
+            .then(|| value.into_string().ok())
+            .flatten()
     })
 }
 
@@ -238,6 +242,7 @@ fn resolve_cargo_token_from_stdout(
 }
 
 pub(crate) fn resolve_registry_auth(
+    fs: &dyn Fs,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     registry_name: Option<&str>,
@@ -246,7 +251,7 @@ pub(crate) fn resolve_registry_auth(
     let provider = resolve_registry_credential_provider(cargo_config, registry_name)?;
     let token = match provider {
         SupportedRegistryCredentialProvider::CargoToken => {
-            let cargo_credentials = Credentials::load_from_home(cargo_home).ok()?;
+            let cargo_credentials = Credentials::load_from_home(fs, cargo_home).ok()?;
             resolve_cargo_token(&cargo_credentials, registry_name)?
         }
         SupportedRegistryCredentialProvider::CargoTokenFromStdout(provider_args) => {
@@ -259,25 +264,29 @@ pub(crate) fn resolve_registry_auth(
 
 #[cfg(test)]
 mod tests {
+    use binstalk::fs::NativeFs;
     use std::{env, io::Cursor, sync::Mutex};
 
     use super::*;
-    use once_cell::sync::Lazy;
-    use tempfile::tempdir;
+    use tempfile::TempDir;
 
-    static ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_get_registry_env_var_normalizes_registry_name() {
         let _guard = ENV_LOCK.lock().unwrap();
-        env::set_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "token");
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::set_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "token") };
 
         assert_eq!(
             get_registry_env_var("private-registry", "TOKEN").as_deref(),
             Some("token")
         );
 
-        env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN");
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN") };
     }
 
     #[test]
@@ -294,12 +303,17 @@ mod tests {
     #[test]
     fn test_registry_provider_env_takes_precedence_over_config() {
         let _guard = ENV_LOCK.lock().unwrap();
-        env::set_var(
-            "CARGO_REGISTRIES_PRIVATE_REGISTRY_CREDENTIAL_PROVIDER",
-            "cargo:libsecret",
-        );
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe {
+            env::set_var(
+                "CARGO_REGISTRIES_PRIVATE_REGISTRY_CREDENTIAL_PROVIDER",
+                "cargo:libsecret",
+            )
+        };
 
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -313,13 +327,16 @@ credential-provider = "cargo:token"
 
         assert!(resolve_registry_credential_provider(&config, Some("private-registry")).is_none());
 
-        env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_CREDENTIAL_PROVIDER");
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_CREDENTIAL_PROVIDER") };
     }
 
     #[test]
     fn test_registry_provider_alias_enables_cargo_token() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -343,12 +360,17 @@ custom = "cargo:token"
     #[test]
     fn test_registry_provider_env_alias_enables_cargo_token() {
         let _guard = ENV_LOCK.lock().unwrap();
-        env::set_var(
-            "CARGO_REGISTRIES_PRIVATE_REGISTRY_CREDENTIAL_PROVIDER",
-            "custom",
-        );
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe {
+            env::set_var(
+                "CARGO_REGISTRIES_PRIVATE_REGISTRY_CREDENTIAL_PROVIDER",
+                "custom",
+            )
+        };
 
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -368,13 +390,16 @@ custom = "cargo:token"
             Some(SupportedRegistryCredentialProvider::CargoToken)
         );
 
-        env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_CREDENTIAL_PROVIDER");
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_CREDENTIAL_PROVIDER") };
     }
 
     #[test]
     fn test_registry_provider_alias_non_token_disables_cargo_token() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -396,6 +421,7 @@ custom = ["cargo-credential-example", "--account", "test"]
     fn test_registry_provider_array_alias_enables_cargo_token() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -420,6 +446,7 @@ custom = "cargo:token"
     fn test_registry_provider_builtin_cargo_names_do_not_use_aliases() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -441,6 +468,7 @@ credential-provider = "cargo:token-from-stdout"
     fn test_registry_provider_string_enables_cargo_token_from_stdout() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -464,6 +492,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
     fn test_registry_provider_alias_enables_cargo_token_from_stdout() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -490,6 +519,7 @@ custom = ["cargo:token-from-stdout", "rustc", "--print", "sysroot"]
     fn test_global_provider_prefers_last_supported_provider() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registry]
@@ -515,6 +545,7 @@ global-credential-providers = [
     fn test_resolve_registry_auth_uses_token_from_stdout_provider() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -525,14 +556,19 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
 
-        let auth =
-            resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
-                .unwrap();
+        let auth = resolve_registry_auth(
+            &NativeFs::default(),
+            &config,
+            tempdir.path(),
+            Some("private-registry"),
+            &registry,
+        )
+        .unwrap();
 
         assert!(!auth.token().is_empty());
         assert_eq!(auth.registry_name(), Some("private-registry"));
@@ -542,6 +578,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
     fn test_resolve_registry_auth_uses_credentials_when_cargo_token_is_enabled() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -552,7 +589,7 @@ credential-provider = "cargo:token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         std::fs::write(
             tempdir.path().join("credentials.toml"),
             r#"
@@ -565,20 +602,28 @@ token = "secret-token"
             .parse()
             .unwrap();
 
-        let auth =
-            resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
-                .unwrap();
+        let auth = resolve_registry_auth(
+            &NativeFs::default(),
+            &config,
+            tempdir.path(),
+            Some("private-registry"),
+            &registry,
+        )
+        .unwrap();
 
-        assert_eq!(auth.token(), "secret-token");
+        assert_eq!(auth.token().as_str(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
     }
 
     #[test]
     fn test_resolve_registry_auth_uses_env_token_when_cargo_token_is_enabled() {
         let _guard = ENV_LOCK.lock().unwrap();
-        env::set_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token");
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::set_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token") };
 
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -589,27 +634,37 @@ credential-provider = "cargo:token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
 
-        let auth =
-            resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
-                .unwrap();
+        let auth = resolve_registry_auth(
+            &NativeFs::default(),
+            &config,
+            tempdir.path(),
+            Some("private-registry"),
+            &registry,
+        )
+        .unwrap();
 
-        assert_eq!(auth.token(), "secret-token");
+        assert_eq!(auth.token().as_str(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
 
-        env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN");
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN") };
     }
 
     #[test]
     fn test_resolve_registry_auth_ignores_config_token() {
         let _guard = ENV_LOCK.lock().unwrap();
-        env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN");
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN") };
 
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -621,28 +676,36 @@ token = "secret-token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
 
-        assert!(resolve_registry_auth(
-            &config,
-            tempdir.path(),
-            Some("private-registry"),
-            &registry,
-        )
-        .is_none());
+        assert!(
+            resolve_registry_auth(
+                &NativeFs::default(),
+                &config,
+                tempdir.path(),
+                Some("private-registry"),
+                &registry,
+            )
+            .is_none()
+        );
 
-        env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN");
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN") };
     }
 
     #[test]
     fn test_resolve_registry_auth_ignores_token_when_provider_is_not_cargo_token() {
         let _guard = ENV_LOCK.lock().unwrap();
-        env::set_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token");
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::set_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token") };
 
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -653,19 +716,24 @@ credential-provider = "cargo:libsecret"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
 
-        assert!(resolve_registry_auth(
-            &config,
-            tempdir.path(),
-            Some("private-registry"),
-            &registry,
-        )
-        .is_none());
+        assert!(
+            resolve_registry_auth(
+                &NativeFs::default(),
+                &config,
+                tempdir.path(),
+                Some("private-registry"),
+                &registry,
+            )
+            .is_none()
+        );
 
-        env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN");
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN") };
     }
 }

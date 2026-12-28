@@ -1,33 +1,39 @@
-use std::{fmt::Debug, future::Future, sync::OnceLock};
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+};
 
-use binstalk_downloader::remote::{self, Response, Url};
-use compact_str::CompactString;
-use percent_encoding::percent_decode_str;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::to_string as to_json_string;
+use binstalk_types::{
+    downloader::{ErrorKind, Remote, Url},
+    errors::{Exn, Result, ResultExt},
+};
+use serde::de::DeserializeOwned;
 use tracing::debug;
 
-use super::{GhApiError, GhGraphQLErrors};
+use super::{GhApiError, remote::GhRemote};
 
-pub(super) fn percent_decode_http_url_path(input: &str) -> CompactString {
-    if input.contains('%') {
-        percent_decode_str(input).decode_utf8_lossy().into()
-    } else {
-        // No '%', no need to decode.
-        CompactString::new(input)
+/// `err` of a request sent by `client`, as a [`GhApiError`] if it is a failure GitHub is known
+/// for.
+pub(crate) fn classify(client: &dyn Remote, err: Exn) -> Exn {
+    match client.error_kind(&err) {
+        Some(ErrorKind::Unauthorized) => Exn::from(GhApiError::Unauthorized),
+        Some(ErrorKind::NotFound) => Exn::from(GhApiError::NotFound),
+        // GitHub says how long to wait: a 429 that doesn't isn't its rate
+        // limit, and would be waited for again and again.
+        Some(ErrorKind::RateLimit {
+            retry_after: retry_after @ Some(_),
+        }) => Exn::from(GhApiError::RateLimit { retry_after }),
+        _ => err,
     }
 }
 
-pub(super) fn check_http_status_and_header(response: Response) -> Result<Response, GhApiError> {
-    match response.status() {
-        remote::StatusCode::UNAUTHORIZED => Err(GhApiError::Unauthorized),
-        remote::StatusCode::NOT_FOUND => Err(GhApiError::NotFound),
-
-        _ => Ok(response.error_for_status()?),
-    }
+pub(super) fn from_json<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+    serde_json::from_slice(body).or_raise_simple_msg("Failed to parse http response body as Json")
 }
 
-fn get_api_endpoint() -> &'static Url {
+pub(super) const GITHUB_JSON: &str = "application/vnd.github+json";
+
+pub(super) fn get_api_endpoint() -> &'static Url {
     static API_ENDPOINT: OnceLock<Url> = OnceLock::new();
 
     API_ENDPOINT.get_or_init(|| {
@@ -36,10 +42,9 @@ fn get_api_endpoint() -> &'static Url {
 }
 
 pub(super) fn issue_restful_api<T>(
-    client: &remote::Client,
+    client: &Arc<GhRemote>,
     path: &[&str],
-    auth_token: Option<&str>,
-) -> impl Future<Output = Result<T, GhApiError>> + Send + 'static
+) -> impl Future<Output = Result<T>> + Send + 'static + use<T>
 where
     T: DeserializeOwned,
 {
@@ -51,80 +56,36 @@ where
 
     debug!("Getting restful API: {url}");
 
-    let mut request_builder = client
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-
-    if let Some(auth_token) = auth_token {
-        request_builder = request_builder.bearer_auth(&auth_token);
-    }
-
-    let future = request_builder.send(false);
+    let client = client.clone();
 
     async move {
-        let response = check_http_status_and_header(future.await?)?;
-
-        Ok(response.json().await?)
+        let headers = [
+            ("Accept", GITHUB_JSON),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+        ];
+        let download = client.get(url, &headers).await?;
+        from_json(&download.bytes(None).await?)
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct GraphQLResponse<T> {
-    data: T,
-    errors: Option<GhGraphQLErrors>,
-}
+#[cfg(test)]
+mod test {
+    use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
 
-#[derive(Serialize)]
-struct GraphQLQuery {
-    query: String,
-}
+    use super::*;
+    use crate::gh_api_client::GhApiErrorExt;
 
-fn get_graphql_endpoint() -> Url {
-    let mut graphql_endpoint = get_api_endpoint().clone();
+    #[tokio::test]
+    async fn only_a_429_with_a_wait_is_a_rate_limit() {
+        for (headers, is_rate_limit) in [("", false), ("\r\nretry-after: 3600", true)] {
+            let server = TestServer::bind().await;
+            let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
+            server.serve_forever(empty_response(&format!("429 Too Many Requests{headers}")));
 
-    graphql_endpoint
-        .path_segments_mut()
-        .expect("get_api_endpoint() should return a https url")
-        .push("graphql");
-
-    graphql_endpoint
-}
-
-pub(super) fn issue_graphql_query<T>(
-    client: &remote::Client,
-    query: String,
-    auth_token: &str,
-) -> impl Future<Output = Result<T, GhApiError>> + Send + 'static
-where
-    T: DeserializeOwned + Debug,
-{
-    let res = to_json_string(&GraphQLQuery { query })
-        .map_err(remote::Error::from)
-        .map(|graphql_query| {
-            let graphql_endpoint = get_graphql_endpoint();
-
-            debug!("Sending graphql query to {graphql_endpoint}: '{graphql_query}'");
-
-            let request_builder = client
-                .post(graphql_endpoint, graphql_query)
-                .header("Accept", "application/vnd.github+json")
-                .bearer_auth(&auth_token);
-
-            request_builder.send(false)
-        });
-
-    async move {
-        let response = check_http_status_and_header(res?.await?)?;
-
-        let mut response: GraphQLResponse<T> = response.json().await?;
-
-        debug!("response = {response:?}");
-
-        if let Some(error) = response.errors.take() {
-            Err(error.into())
-        } else {
-            Ok(response.data)
+            let url = Url::parse("https://api.github.com/repos/o/r").unwrap();
+            let err = Remote::get(&*client, url, &[]).await.unwrap_err();
+            let err = classify(&*client, err);
+            assert_eq!(err.rate_limit().is_some(), is_rate_limit, "{err:?}");
         }
     }
 }

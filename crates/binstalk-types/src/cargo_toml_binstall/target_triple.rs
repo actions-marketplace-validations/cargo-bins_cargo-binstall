@@ -30,26 +30,48 @@ impl TargetTriple {
         }
         options.into_iter().flat_map(CfgOption::into_cfgs).collect()
     }
+
+    /// The value of the key `key` of templates such as `pkg-url` and `bin-dir`, if it is
+    /// one about the target.
+    pub fn template_value(&self, key: &str) -> Option<Cow<'_, str>> {
+        match key {
+            // Intentional: `target-family` in the template refers to the OS,
+            // not to the `rustc` target family.
+            "target-family" => Some(self.os.into_str()),
+            // `rustc`-style OS name, e.g. `macos` rather than `darwin`.
+            "os-name" => Some(CfgOption::Os(self.os).value()),
+            "target-arch" => Some(self.arch.into_str()),
+            "target-libc" => Some(self.env.into_str()),
+            "target-vendor" => Some(Cow::Borrowed(self.vendor.as_str())),
+
+            _ => None,
+        }
+    }
 }
 
 impl FromStr for TargetTriple {
     type Err = TargetTripleParseError;
 
-    fn from_str(mut s: &str) -> Result<Self, Self::Err> {
-        let is_universal_macos = is_universal_macos(s);
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // target-lexicon cannot parse these targets, so parse a target that
+        // shares everything but the architecture and put the arch back after.
+        let (triple, arch) = if is_universal_macos(s) {
+            (
+                Triple::from_str("x86_64-apple-darwin")?,
+                Some(ArchOr::Universal),
+            )
+        } else if let Some(rest) = s.strip_prefix("arm64ec-") {
+            (
+                Triple::from_str(&format!("aarch64-{rest}"))?,
+                Some(ArchOr::Arm64ec),
+            )
+        } else {
+            (Triple::from_str(s)?, None)
+        };
 
-        if is_universal_macos {
-            s = "x86_64-apple-darwin";
-        }
-
-        let triple = Triple::from_str(s)?;
         Ok(Self {
             os: triple.operating_system,
-            arch: if is_universal_macos {
-                ArchOr::Universal
-            } else {
-                ArchOr::Arch(triple.architecture)
-            },
+            arch: arch.unwrap_or(ArchOr::Arch(triple.architecture)),
             env: triple.environment,
             vendor: triple.vendor,
             family: Family::from_os(triple.operating_system),
@@ -117,12 +139,16 @@ impl<'a> CfgOption<'a> {
     }
 }
 
-/// Either an [`Architecture`] from an LLVM target triple, or "universal",
-/// which is an Apple multi-architecture binary.
+/// Either an [`Architecture`] from an LLVM target triple, or an architecture
+/// that [`Architecture`] has no variant for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArchOr {
     Arch(Architecture),
+    /// "universal", which is an Apple multi-architecture binary.
     Universal,
+    /// "arm64ec", Windows on ARM64 code that is ABI compatible with x64,
+    /// see <https://learn.microsoft.com/en-us/windows/arm/arm64ec>.
+    Arm64ec,
 }
 
 impl ArchOr {
@@ -130,6 +156,7 @@ impl ArchOr {
         match self {
             Self::Arch(arch) => arch.into_str(),
             Self::Universal => Cow::Borrowed("universal"),
+            Self::Arm64ec => Cow::Borrowed("arm64ec"),
         }
     }
 }
@@ -288,6 +315,20 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_windows_arm64ec_target() {
+        let triple: TargetTriple = "arm64ec-pc-windows-msvc".parse().unwrap();
+
+        assert_eq!(triple.os, OperatingSystem::Windows);
+        assert_eq!(triple.arch, ArchOr::Arm64ec);
+        assert_eq!(triple.env, Environment::Msvc);
+        assert_eq!(triple.vendor, Vendor::Pc);
+        assert_eq!(triple.family, Some(Family::Windows));
+
+        // Matches `rustc --print cfg --target arm64ec-pc-windows-msvc`.
+        assert!(triple.cfgs().iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_arch" && value == "arm64ec")));
+    }
+
+    #[test]
     fn test_parse_freebsd_target() {
         let triple: TargetTriple = "x86_64-unknown-freebsd".parse().unwrap();
 
@@ -376,9 +417,10 @@ mod tests {
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_arch" && value == "x86_64")));
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_env" && value == "gnu")));
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_vendor" && value == "unknown")));
-        assert!(cfgs
-            .iter()
-            .any(|c| matches!(c, Cfg::Name(ident) if ident.name == "unix")));
+        assert!(
+            cfgs.iter()
+                .any(|c| matches!(c, Cfg::Name(ident) if ident.name == "unix"))
+        );
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_family" && value == "unix")));
     }
 
@@ -392,9 +434,10 @@ mod tests {
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_arch" && value == "x86_64")));
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_env" && value == "msvc")));
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_vendor" && value == "pc")));
-        assert!(cfgs
-            .iter()
-            .any(|c| matches!(c, Cfg::Name(ident) if ident.name == "windows")));
+        assert!(
+            cfgs.iter()
+                .any(|c| matches!(c, Cfg::Name(ident) if ident.name == "windows"))
+        );
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_family" && value == "windows")));
     }
 
@@ -408,9 +451,53 @@ mod tests {
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_arch" && value == "universal")));
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_env" && value == "unknown")));
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_vendor" && value == "apple")));
-        assert!(cfgs
-            .iter()
-            .any(|c| matches!(c, Cfg::Name(ident) if ident.name == "unix")));
+        assert!(
+            cfgs.iter()
+                .any(|c| matches!(c, Cfg::Name(ident) if ident.name == "unix"))
+        );
         assert!(cfgs.iter().any(|c| matches!(c, Cfg::KeyPair(ident, value) if ident.name == "target_family" && value == "unix")));
+    }
+
+    #[test]
+    fn test_os_name_macos() {
+        let triple: TargetTriple = "aarch64-apple-darwin".parse().unwrap();
+        assert_eq!(triple.template_value("os-name").as_deref(), Some("macos"));
+    }
+
+    #[test]
+    fn test_os_name_linux() {
+        let triple: TargetTriple = "x86_64-unknown-linux-gnu".parse().unwrap();
+        assert_eq!(triple.template_value("os-name").as_deref(), Some("linux"));
+    }
+
+    #[test]
+    fn test_os_name_windows() {
+        let triple: TargetTriple = "x86_64-pc-windows-msvc".parse().unwrap();
+        assert_eq!(triple.template_value("os-name").as_deref(), Some("windows"));
+    }
+
+    #[test]
+    fn test_target_arch_arm64ec() {
+        let triple: TargetTriple = "arm64ec-pc-windows-msvc".parse().unwrap();
+        assert_eq!(
+            triple.template_value("target-arch").as_deref(),
+            Some("arm64ec")
+        );
+        assert_eq!(triple.template_value("os-name").as_deref(), Some("windows"));
+        assert_eq!(
+            triple.template_value("target-libc").as_deref(),
+            Some("msvc")
+        );
+    }
+
+    #[test]
+    fn test_existing_keys_unchanged() {
+        let triple: TargetTriple = "x86_64-unknown-linux-gnu".parse().unwrap();
+        assert_eq!(
+            triple.template_value("target-arch").as_deref(),
+            Some("x86_64")
+        );
+        assert_eq!(triple.template_value("target-libc").as_deref(), Some("gnu"));
+        assert_eq!(triple.template_value("unknown-key"), None);
     }
 }

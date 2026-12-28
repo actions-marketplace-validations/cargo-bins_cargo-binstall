@@ -1,104 +1,130 @@
-use std::fmt;
+use std::mem;
 
+use binstalk_types::{SecretString, errors::Result};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use reqwest::Method;
+use reqwest::{
+    Method, Request,
+    header::{HeaderValue, InvalidHeaderValue},
+};
+use zeroize::Zeroizing;
 
-use super::{header, Client, Error, HttpError, StatusCode, Url};
+use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header};
 
-pub use reqwest::Body;
+/// A header value for a secret, such as a token.
+///
+/// It isn't copied: its clones share the buffer of `value`, which is zeroed
+/// once the last one is dropped. It is also left out of `Debug` output.
+pub fn sensitive_header_value(mut value: SecretString) -> Result<HeaderValue, InvalidHeaderValue> {
+    sensitive_header(Zeroizing::new(mem::take(&mut **value).into_bytes()))
+}
 
-#[cfg(feature = "json")]
-pub use serde_json::Error as JsonError;
+/// A sensitive header value, which keeps `value` without copying it and
+/// zeroes it once its last clone is dropped.
+pub(super) fn sensitive_header(
+    value: Zeroizing<Vec<u8>>,
+) -> Result<HeaderValue, InvalidHeaderValue> {
+    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(value))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
 
 #[derive(Debug)]
-pub struct RequestBuilder {
+pub(super) struct RequestBuilder {
     pub(super) client: Client,
     pub(super) inner: reqwest::RequestBuilder,
 }
 
 impl RequestBuilder {
-    pub fn bearer_auth(self, token: &dyn fmt::Display) -> Self {
+    #[cfg(test)]
+    pub fn header(self, key: impl AsRef<str>, value: &str) -> Self {
         Self {
             client: self.client,
-            inner: self.inner.bearer_auth(token),
+            inner: self.inner.header(key.as_ref(), value),
         }
     }
 
-    pub fn header(self, key: &str, value: &str) -> Self {
+    /// Set `headers` in place of any of the same name, such as the credentials of the url.
+    pub fn headers(self, headers: header::HeaderMap) -> Self {
         Self {
             client: self.client,
-            inner: self.inner.header(key, value),
+            inner: self.inner.headers(headers),
         }
     }
 
-    pub fn body(self, body: impl Into<Body>) -> Self {
+    pub fn body(self, body: Bytes) -> Self {
         Self {
             client: self.client,
-            inner: self.inner.body(body.into()),
+            inner: self.inner.body(body),
         }
     }
 
-    pub async fn send(self, error_for_status: bool) -> Result<Response, Error> {
-        let request = self.inner.build()?;
-        let method = request.method().clone();
-        Ok(Response {
-            inner: self.client.send_request(request, error_for_status).await?,
-            method,
-        })
+    pub fn build(self) -> Result<Request> {
+        self.inner.build().map_err(|err| err.without_url().into())
+    }
+
+    #[cfg(test)]
+    pub async fn send(self) -> Result<Response> {
+        let client = self.client.clone();
+        client.0.send_request(&self.build()?, true, true).await
     }
 }
 
 #[derive(Debug)]
-pub struct Response {
+pub(super) struct Response {
     inner: reqwest::Response,
     method: Method,
+    /// The url asked for, if the request was sent to a mirror instead: the
+    /// url of `inner` is then the mirror's.
+    asked_url: Option<Box<Url>>,
 }
 
 impl Response {
-    pub async fn bytes(self) -> Result<Bytes, Error> {
-        self.inner.bytes().await.map_err(Error::from)
+    pub(super) fn new(inner: reqwest::Response, method: Method, asked_url: Option<Url>) -> Self {
+        Self {
+            inner,
+            method,
+            asked_url: asked_url.map(Box::new),
+        }
     }
 
-    pub fn bytes_stream(self) -> impl Stream<Item = Result<Bytes, Error>> {
-        let url = Box::new(self.inner.url().clone());
+    /// The next chunk of the body, or `None` once it has all been read.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        match self.inner.chunk().await {
+            Ok(chunk) => Ok(chunk),
+            Err(err) => Err(err.raise_http(&self.method, self.url())),
+        }
+    }
+
+    pub fn bytes_stream(self) -> impl Stream<Item = Result<Bytes>> {
+        let url = Box::new(self.url().clone());
         let method = self.method;
 
-        self.inner.bytes_stream().map(move |res| {
-            res.map_err(|err| {
-                Error::Http(Box::new(HttpError {
-                    method: method.clone(),
-                    url: Url::clone(&*url),
-                    err,
-                }))
-            })
-        })
+        self.inner
+            .bytes_stream()
+            .map(move |res| res.map_err(|err| err.raise_http(&method, &url)))
     }
 
     pub fn status(&self) -> StatusCode {
         self.inner.status()
     }
 
+    /// The url asked for, after the redirects followed, or as it was asked
+    /// for if it was sent to a mirror, whatever redirects it passed on.
     pub fn url(&self) -> &Url {
-        self.inner.url()
+        self.asked_url.as_deref().unwrap_or(self.inner.url())
     }
 
     pub fn method(&self) -> &Method {
         &self.method
     }
 
-    pub fn error_for_status_ref(&self) -> Result<&Self, Error> {
-        match self.inner.error_for_status_ref() {
-            Ok(_) => Ok(self),
-            Err(err) => Err(Error::Http(Box::new(HttpError {
-                method: self.method().clone(),
-                url: self.url().clone(),
-                err,
-            }))),
-        }
+    pub fn error_for_status_ref(&self) -> Result<&Self> {
+        HttpError::check_status(self.method(), self.url(), &self.inner)?;
+        Ok(self)
     }
 
-    pub fn error_for_status(self) -> Result<Self, Error> {
+    pub fn error_for_status(self) -> Result<Self> {
         match self.error_for_status_ref() {
             Ok(_) => Ok(self),
             Err(err) => Err(err),
@@ -107,14 +133,5 @@ impl Response {
 
     pub fn headers(&self) -> &header::HeaderMap {
         self.inner.headers()
-    }
-
-    #[cfg(feature = "json")]
-    pub async fn json<T>(self) -> Result<T, Error>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        let bytes = self.error_for_status()?.bytes().await?;
-        Ok(serde_json::from_slice(&bytes)?)
     }
 }

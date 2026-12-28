@@ -1,179 +1,196 @@
-use std::{fmt, io, path::Path};
+use std::{
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
+use async_compression::tokio::bufread;
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
+use binstalk_types::errors::{FrameExt, Result, bail};
+use binstalk_types::{
+    PackageFiles,
+    downloader::{self, BoxFuture},
+    fs::TempDir,
+    message,
+};
 use bytes::Bytes;
-use futures_util::{stream::FusedStream, Stream, StreamExt};
+use futures_util::{
+    Stream, StreamExt, TryFutureExt, TryStreamExt, future::Either, stream::FusedStream,
+};
 use thiserror::Error as ThisError;
-use tracing::{debug, error, instrument};
+use tokio::io::AsyncRead;
+use tracing::{Instrument, error, info_span};
 
-pub use binstalk_types::cargo_toml_binstall::{PkgFmt, TarBasedFmt};
-pub use rc_zip_sync::rc_zip::error::Error as ZipError;
+pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
+pub use binstalk_types::downloader::{ArchiveEntry, ArchiveVisitor, DataVerifier, EntryKind};
 
-use crate::remote::{Client, Error as RemoteError, Response, Url};
+use crate::utils::stream_reader;
 
-mod async_extractor;
-use async_extractor::*;
+/// A download, as the readers of archives and single binaries take it.
+type DynStream<'a> = dyn Stream<Item = Result<Bytes>> + Send + Unpin + 'a;
 
-mod async_tar_visitor;
-use async_tar_visitor::extract_tar_based_stream_and_visit;
-pub use async_tar_visitor::{TarEntriesVisitor, TarEntry, TarEntryType};
+mod archive;
+use archive::{extract_archive, visit};
 
-mod extractor;
+mod bin;
+use bin::extract_bin;
+
+mod tar_reader;
 
 mod extracted_files;
-pub use extracted_files::{ExtractedFiles, ExtractedFilesEntry};
+pub use extracted_files::ExtractedFiles;
 
-mod zip_extraction;
+mod zip_reader;
 
+#[cfg(test)]
+pub(crate) mod test_utils;
+
+mod extract_fs;
+pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
+
+mod unpack_limit;
+use unpack_limit::UnpackBudget;
+pub use unpack_limit::UnpackLimit;
+
+/// Extraction would have written more than the [`UnpackLimit`] of the
+/// [`ExtractDir`] allows, which is most likely a decompression bomb.
 #[derive(Debug, ThisError)]
-#[non_exhaustive]
-pub enum DownloadError {
-    #[error("Failed to extract zipfile: {0}")]
-    Unzip(#[from] ZipError),
-
-    #[error("Failed to download from remote: {0}")]
-    Remote(#[from] RemoteError),
-
-    /// A generic I/O error.
-    ///
-    /// - Code: `binstall::io`
-    /// - Exit: 74
-    #[error("I/O Error: {0}")]
-    Io(io::Error),
+#[error(
+    "Extraction would write more than {} MiB, refusing to extract further (possible decompression bomb)",
+    *limit as f64 / (1024.0 * 1024.0)
+)]
+pub struct UnpackLimitExceeded {
+    pub limit: u64,
 }
 
-impl From<io::Error> for DownloadError {
-    fn from(err: io::Error) -> Self {
-        err.downcast::<DownloadError>()
-            .unwrap_or_else(DownloadError::Io)
-    }
+/// The archive has more files than an [`ExtractDir`] extracts, each of
+/// which is held open, which is most likely a bomb.
+#[derive(Debug, ThisError)]
+#[error(
+    "Archive has more than {limit} files, refusing to extract further (possible decompression bomb)"
+)]
+pub struct TooManyFiles {
+    pub limit: u32,
 }
 
-impl From<DownloadError> for io::Error {
-    fn from(e: DownloadError) -> io::Error {
-        match e {
-            DownloadError::Io(io_error) => io_error,
-            e => io::Error::other(e),
-        }
-    }
+/// The content of a url, for any [`Remote`](downloader::Remote) to give.
+pub struct Download {
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + Sync>>,
+    unpack_limit: UnpackLimit,
+    last_modified: Option<SystemTime>,
+    retry_after: Option<Duration>,
 }
 
-pub trait DataVerifier: Send + Sync {
-    /// Digest input data.
-    ///
-    /// This method can be called repeatedly for use with streaming messages,
-    /// it will be called in the order of the message received.
-    fn update(&mut self, data: &Bytes);
-
-    /// Finalise the data verification.
-    ///
-    /// Return false if the data is invalid.
-    fn validate(&mut self) -> bool;
-}
-
-impl DataVerifier for () {
-    fn update(&mut self, _: &Bytes) {}
-    fn validate(&mut self) -> bool {
-        true
-    }
-}
-
-#[derive(Debug)]
-enum DownloadContent {
-    ToIssue { client: Client, url: Url },
-    Response(Response),
-}
-
-impl DownloadContent {
-    async fn into_response(self) -> Result<Response, DownloadError> {
-        Ok(match self {
-            DownloadContent::ToIssue { client, url } => client.get(url).send(true).await?,
-            DownloadContent::Response(response) => response,
-        })
-    }
-}
-
-pub struct Download<'a> {
-    content: DownloadContent,
-    data_verifier: Option<&'a mut dyn DataVerifier>,
-}
-
-impl fmt::Debug for Download<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.content, f)
-    }
-}
-
-impl Download<'static> {
-    pub fn new(client: Client, url: Url) -> Self {
-        Self {
-            content: DownloadContent::ToIssue { client, url },
-            data_verifier: None,
-        }
-    }
-
-    pub fn from_response(response: Response) -> Self {
-        Self {
-            content: DownloadContent::Response(response),
-            data_verifier: None,
-        }
-    }
-}
-
-impl<'a> Download<'a> {
-    pub fn new_with_data_verifier(
-        client: Client,
-        url: Url,
-        data_verifier: &'a mut dyn DataVerifier,
+impl Download {
+    /// * `unpack_limit` - Of [`downloader::Download::extract`].
+    pub fn new(
+        stream: impl Stream<Item = Result<Bytes>> + Send + Sync + 'static,
+        unpack_limit: UnpackLimit,
     ) -> Self {
         Self {
-            content: DownloadContent::ToIssue { client, url },
-            data_verifier: Some(data_verifier),
+            stream: Box::pin(stream),
+            unpack_limit,
+            last_modified: None,
+            retry_after: None,
         }
     }
 
-    pub fn from_response_with_data_verifier(
-        response: Response,
-        data_verifier: &'a mut dyn DataVerifier,
-    ) -> Self {
+    /// When the content was last modified, if its server says, for
+    /// [`DataVerifier::last_modified`].
+    pub fn with_last_modified(self, last_modified: Option<SystemTime>) -> Self {
         Self {
-            content: DownloadContent::Response(response),
-            data_verifier: Some(data_verifier),
+            last_modified,
+            ..self
         }
     }
 
-    pub fn with_data_verifier(self, data_verifier: &mut dyn DataVerifier) -> Download<'_> {
-        Download {
-            content: self.content,
-            data_verifier: Some(data_verifier),
+    /// See [`downloader::Download::retry_after`].
+    pub fn with_retry_after(self, retry_after: Option<Duration>) -> Self {
+        Self {
+            retry_after,
+            ..self
         }
     }
 
-    async fn get_stream(
+    /// The content, which `data_verifier` sees as it is read.
+    fn verified_by<'a>(
         self,
-    ) -> Result<
-        impl FusedStream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin + 'a,
-        DownloadError,
-    > {
-        let mut data_verifier = self.data_verifier;
-        Ok(self
-            .content
-            .into_response()
-            .await?
-            .bytes_stream()
-            .map(move |res| {
-                let bytes = res?;
-
+        mut data_verifier: Option<&'a mut dyn DataVerifier>,
+    ) -> impl FusedStream<Item = Result<Bytes>> + Send + Unpin + 'a {
+        if let (Some(data_verifier), Some(time)) = (&mut data_verifier, self.last_modified) {
+            data_verifier.last_modified(time);
+        }
+        self.stream
+            .inspect_ok(move |bytes| {
                 if let Some(data_verifier) = &mut data_verifier {
-                    data_verifier.update(&bytes);
+                    data_verifier.update(bytes);
                 }
-
-                Ok(bytes)
             })
             // Call `fuse` at the end to make sure `data_verifier` is only
             // called when the stream still has elements left.
-            .fuse())
+            .fuse()
     }
+
+    /// [`downloader::Download::extract`] to any `fs`, such as an [`ExtractDir`],
+    /// which is returned.
+    ///
+    /// Of an archive, only directories, regular files, symlinks and (from tar)
+    /// hard links are extracted, of the entries [`downloader::Download::visit`]
+    /// reads.
+    pub fn extract_to<'a, F: ExtractFs + 'a>(
+        self,
+        fmt: PkgFmt,
+        mut fs: F,
+        data_verifier: Option<&'a mut dyn DataVerifier>,
+    ) -> impl Future<Output = Result<F>> + Send + 'a {
+        // Not `#[instrument]`: it keeps the arguments twice in the future.
+        async move {
+            let has_data_verifier = data_verifier.is_some();
+            let mut stream = self.verified_by(data_verifier);
+
+            let res = extract(&mut stream, &mut fs, fmt).await;
+
+            if has_data_verifier {
+                consume_stream(&mut stream).await;
+            }
+            res?;
+            Ok(fs)
+        }
+        .instrument(info_span!("extract", ?fmt))
+    }
+}
+
+/// Join a body's chunks into one buffer, copying each byte at most once: a single chunk is
+/// returned as it is, and more are copied into a buffer that fits all of them.
+///
+/// More than `max_len` bytes are an error.
+async fn collect_bytes(
+    mut stream: impl Stream<Item = Result<Bytes>> + Unpin,
+    max_len: u64,
+) -> Result<Bytes> {
+    let mut len = 0_usize;
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.try_next().await? {
+        len += chunk.len();
+        if len as u64 > max_len {
+            bail!(message!("longer than {max_len} bytes"));
+        }
+        // HTTP/2 may end a body with an empty one.
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
+    }
+    Ok(match <[Bytes; 1]>::try_from(chunks) {
+        Ok([chunk]) => chunk,
+        Err(chunks) => {
+            let mut bytes = Vec::with_capacity(len);
+            // Not `concat`, which would hold all of them until the end.
+            for chunk in chunks {
+                bytes.extend_from_slice(&chunk);
+            }
+            bytes.into()
+        }
+    })
 }
 
 /// Make sure `stream` is an alias instead of taking the value to avoid
@@ -182,114 +199,223 @@ impl<'a> Download<'a> {
 /// Accept `FusedStream` only since the `stream` could be already consumed.
 async fn consume_stream<S>(stream: &mut S)
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + FusedStream + Unpin,
+    S: Stream<Item = Result<Bytes>> + FusedStream + Unpin,
 {
     while let Some(res) = stream.next().await {
         if let Err(err) = res {
-            error!(?err, "failed to consume stream");
+            error!(err = %err.display_chain(), "failed to consume stream");
             break;
         }
     }
 }
 
-impl Download<'_> {
-    /// Download a file from the provided URL and process it in memory.
-    ///
-    /// This does not support verifying a checksum due to the partial extraction
-    /// and will ignore one if specified.
-    ///
-    /// NOTE that this API does not support gnu extension sparse file unlike
-    /// [`Download::and_extract`].
-    #[instrument(skip(self, visitor))]
-    pub async fn and_visit_tar(
-        self,
-        fmt: TarBasedFmt,
-        visitor: &mut dyn TarEntriesVisitor,
-    ) -> Result<(), DownloadError> {
-        let has_data_verifier = self.data_verifier.is_some();
-        let mut stream = self.get_stream().await?;
-
-        debug!("Downloading and extracting then in-memory processing");
-
-        let res = extract_tar_based_stream_and_visit(&mut stream, fmt, visitor).await;
-
-        if has_data_verifier {
-            consume_stream(&mut stream).await;
+/// Extract the `fmt` download `stream` holds to `fs`.
+fn extract<'a>(
+    stream: &'a mut DynStream<'_>,
+    fs: &'a mut impl ExtractFs,
+    fmt: PkgFmt,
+) -> impl Future<Output = Result<()>> + 'a {
+    match fmt.decompose() {
+        PkgFmtDecomposed::Bin => Either::Left(extract_bin(stream, fs, None)),
+        PkgFmtDecomposed::CompressedBin(fmt) => Either::Left(extract_bin(stream, fs, Some(fmt))),
+        PkgFmtDecomposed::Tar(_) | PkgFmtDecomposed::Zip => {
+            Either::Right(extract_archive(stream, fmt, fs))
         }
+    }
+}
 
-        if res.is_ok() {
-            debug!("Download, extraction and in-memory procession OK");
-        }
-
-        res
+/// `stream` read, decompressed as `fmt` says if it is compressed.
+///
+/// A file made by concatenating compressed streams, which `cat a.gz b.gz`
+/// gives and parallel compressors such as pbzip2 and bgzip write, is still
+/// one valid file, so it is read past the end of the first stream.
+fn decompress<'r>(
+    stream: impl Stream<Item = Result<Bytes>> + Send + 'r,
+    fmt: Option<CompressionFmt>,
+) -> Pin<Box<dyn AsyncRead + Send + 'r>> {
+    let reader = stream_reader(stream);
+    macro_rules! decoder {
+        ($decoder:ident) => {{
+            let mut decoder = bufread::$decoder::new(reader);
+            decoder.multiple_members(true);
+            Box::pin(decoder)
+        }};
     }
 
-    /// Download a file from the provided URL and extract it to the provided path.
-    ///
-    /// NOTE that this will only extract directory and regular files.
-    #[instrument(
-        skip(self, path),
-        fields(path = format_args!("{}", path.as_ref().display()))
-    )]
-    pub async fn and_extract(
-        self,
+    match fmt {
+        None => Box::pin(reader),
+        Some(CompressionFmt::Gz) => decoder!(GzipDecoder),
+        Some(CompressionFmt::Bz2) => decoder!(BzDecoder),
+        Some(CompressionFmt::Xz) => decoder!(XzDecoder),
+        Some(CompressionFmt::Zst) => decoder!(ZstdDecoder),
+    }
+}
+
+impl downloader::Download for Download {
+    fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
+    }
+
+    fn bytes(self: Box<Self>, max_len: Option<u64>) -> BoxFuture<'static, Result<Bytes>> {
+        let max_len = max_len.unwrap_or(u64::MAX);
+        Box::pin(collect_bytes(self.stream, max_len).instrument(info_span!("bytes")))
+    }
+
+    /// Of GNU sparse files, only the pax 1.0 format, which bsdtar writes, is
+    /// supported.
+    fn visit<'a>(
+        self: Box<Self>,
         fmt: PkgFmt,
-        path: impl AsRef<Path>,
-    ) -> Result<ExtractedFiles, DownloadError> {
-        async fn inner(
-            this: Download<'_>,
-            fmt: PkgFmt,
-            path: &Path,
-        ) -> Result<ExtractedFiles, DownloadError> {
-            let has_data_verifier = this.data_verifier.is_some();
-            let mut stream = this.get_stream().await?;
+        visitor: &'a mut dyn ArchiveVisitor,
+        data_verifier: Option<&'a mut dyn DataVerifier>,
+    ) -> BoxFuture<'a, Result<()>> {
+        // Not `#[instrument]`: it keeps the arguments twice in the future.
+        let visit = async move {
+            if fmt.is_single_file() {
+                bail!(message!("{fmt} is a single file, not an archive"));
+            }
+            let has_data_verifier = data_verifier.is_some();
+            let mut stream = self.verified_by(data_verifier);
 
-            debug!("Downloading and extracting to: '{}'", path.display());
-
-            let res = match fmt.decompose() {
-                PkgFmtDecomposed::Tar(fmt) => {
-                    extract_tar_based_stream(&mut stream, path, fmt).await
-                }
-                PkgFmtDecomposed::Bin => extract_bin(&mut stream, path).await,
-                PkgFmtDecomposed::Zip => extract_zip(&mut stream, path).await,
-            };
+            let res = visit(&mut stream, fmt, visitor).await;
 
             if has_data_verifier {
                 consume_stream(&mut stream).await;
             }
-
-            if res.is_ok() {
-                debug!("Download OK, extracted to: '{}'", path.display());
-            }
-
             res
-        }
-
-        inner(self, fmt, path.as_ref()).await
+        };
+        Box::pin(visit.instrument(info_span!("visit", ?fmt)))
     }
 
-    #[instrument(skip(self))]
-    pub async fn into_bytes(self) -> Result<Bytes, DownloadError> {
-        let bytes = self.content.into_response().await?.bytes().await?;
-        if let Some(verifier) = self.data_verifier {
-            verifier.update(&bytes);
-        }
-        Ok(bytes)
+    /// # Panics
+    ///
+    /// If the tokio runtime is a current-thread one.
+    fn extract<'a>(
+        self: Box<Self>,
+        fmt: PkgFmt,
+        dir: Arc<dyn TempDir>,
+        data_verifier: Option<&'a mut dyn DataVerifier>,
+    ) -> BoxFuture<'a, Result<Arc<dyn PackageFiles>>> {
+        let dir = ExtractDir::new(dir, self.unpack_limit);
+        Box::pin(
+            self.extract_to(fmt, dir, data_verifier)
+                .map_ok(|dir| Arc::new(dir.into_extracted_files()) as _),
+        )
     }
 }
 
 #[cfg(test)]
 mod test {
-    use super::*;
+    use super::{test_utils::temp_dir, *};
 
-    use std::{
-        collections::{HashMap, HashSet},
-        ffi::OsStr,
-        num::NonZeroU16,
-    };
-    use tempfile::tempdir;
+    use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16, path::Path};
+
+    use binstalk_types::downloader::{Download as _, Remote, Url};
+    use futures_util::stream;
+
+    use crate::remote::Client;
+
+    fn names<'a>(dir: Option<impl Iterator<Item = &'a OsStr>>) -> HashSet<&'a OsStr> {
+        dir.unwrap().collect()
+    }
+
+    /// The data verifier learns when the data was uploaded, before the data.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn last_modified_reaches_the_data_verifier() {
+        #[derive(Default)]
+        struct Recorder {
+            last_modified: Option<SystemTime>,
+            seen_data_first: bool,
+        }
+
+        impl DataVerifier for Recorder {
+            fn last_modified(&mut self, time: SystemTime) {
+                self.last_modified = Some(time);
+            }
+            fn update(&mut self, _: &Bytes) {
+                self.seen_data_first |= self.last_modified.is_none();
+            }
+        }
+
+        for last_modified in [Some(SystemTime::UNIX_EPOCH), None] {
+            let mut recorder = Recorder::default();
+            let body = stream::iter([Ok("body".into())]);
+            Box::new(Download::new(body, UnpackLimit::DEFAULT).with_last_modified(last_modified))
+                .extract(PkgFmt::Bin, temp_dir(), Some(&mut recorder))
+                .await
+                .unwrap();
+            assert_eq!(recorder.last_modified, last_modified);
+            assert_eq!(recorder.seen_data_first, last_modified.is_none());
+        }
+    }
 
     #[tokio::test]
+    async fn bytes_are_joined_up_to_a_length() {
+        for (chunks, max_len, expected) in [
+            (&[][..], Some(0), Some("")),
+            (&["body"], Some(4), Some("body")),
+            (&["body"], Some(3), None),
+            (&["b", "o", "dy"], None, Some("body")),
+            (&["b", "o", "dy"], Some(4), Some("body")),
+            (&["b", "o", "dy"], Some(3), None),
+        ] {
+            let body = stream::iter(chunks.iter().map(|&chunk| Ok(chunk.into())));
+            let download = Box::new(Download::new(body, UnpackLimit::DEFAULT));
+            let bytes = download.bytes(max_len).await.ok();
+            assert_eq!(bytes, expected.map(Bytes::from), "{chunks:?} {max_len:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_chunk_is_not_copied() {
+        let chunk = Bytes::from("body".to_owned());
+        let chunks = [chunk.clone(), Bytes::new()].map(Ok);
+        let bytes = collect_bytes(stream::iter(chunks), 4).await;
+        assert_eq!(bytes.unwrap().as_ptr(), chunk.as_ptr());
+    }
+
+    /// A single file is refused before it is read.
+    #[tokio::test]
+    async fn single_file_is_not_visited() {
+        struct Unused;
+
+        #[async_trait::async_trait]
+        impl ArchiveVisitor for Unused {
+            async fn visit(&mut self, _: &mut ArchiveEntry<'_>) -> Result<()> {
+                unreachable!()
+            }
+        }
+
+        for fmt in [
+            PkgFmt::Bin,
+            PkgFmt::Gz,
+            PkgFmt::Bz2,
+            PkgFmt::Xz,
+            PkgFmt::Zst,
+        ] {
+            let body = stream::poll_fn(|_| unreachable!());
+            let err = Box::new(Download::new(body, UnpackLimit::DEFAULT))
+                .visit(fmt, &mut Unused, None)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:?}").contains("is a single file, not an archive"),
+                "{fmt}: {err:?}"
+            );
+        }
+    }
+
+    async fn get_and_extract(client: &Client, url: &str, fmt: PkgFmt) -> ExtractedFiles {
+        let download = client.get(Url::parse(url).unwrap(), &[]).await.unwrap();
+        let body = stream::iter([download.bytes(None).await]);
+        Download::new(body, UnpackLimit::DEFAULT)
+            .extract_to(fmt, ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT), None)
+            .await
+            .unwrap()
+            .into_extracted_files()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_and_extract() {
         let client = crate::remote::Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
@@ -305,50 +431,31 @@ mod test {
         // cargo-binstall
         let cargo_binstall_url = "https://github.com/cargo-bins/cargo-binstall/releases/download/v0.20.1/cargo-binstall-aarch64-unknown-linux-musl.tgz";
 
-        let extracted_files =
-            Download::new(client.clone(), Url::parse(cargo_binstall_url).unwrap())
-                .and_extract(PkgFmt::Tgz, tempdir().unwrap())
-                .await
-                .unwrap();
+        let extracted_files = get_and_extract(&client, cargo_binstall_url, PkgFmt::Tgz).await;
 
         assert!(extracted_files.has_file(Path::new("cargo-binstall")));
         assert!(!extracted_files.has_file(Path::new("1234")));
 
-        let files = HashSet::from([OsStr::new("cargo-binstall").into()]);
-        assert_eq!(extracted_files.get_dir(Path::new(".")).unwrap(), &files);
-
         assert_eq!(
-            extracted_files.0,
-            HashMap::from([
-                (
-                    Path::new("cargo-binstall").into(),
-                    ExtractedFilesEntry::File
-                ),
-                (
-                    Path::new(".").into(),
-                    ExtractedFilesEntry::Dir(Box::new(files))
-                )
-            ])
+            names(extracted_files.get_dir(Path::new("."))),
+            HashSet::from([OsStr::new("cargo-binstall")])
         );
 
         // cargo-watch
         let cargo_watch_url = "https://github.com/watchexec/cargo-watch/releases/download/v8.4.0/cargo-watch-v8.4.0-aarch64-unknown-linux-gnu.tar.xz";
 
-        let extracted_files = Download::new(client.clone(), Url::parse(cargo_watch_url).unwrap())
-            .and_extract(PkgFmt::Txz, tempdir().unwrap())
-            .await
-            .unwrap();
+        let extracted_files = get_and_extract(&client, cargo_watch_url, PkgFmt::Txz).await;
 
         let dir = Path::new("cargo-watch-v8.4.0-aarch64-unknown-linux-gnu");
 
         assert_eq!(
-            extracted_files.get_dir(Path::new(".")).unwrap(),
-            &HashSet::from([dir.as_os_str().into()])
+            names(extracted_files.get_dir(Path::new("."))),
+            HashSet::from([dir.as_os_str()])
         );
 
         assert_eq!(
-            extracted_files.get_dir(dir).unwrap(),
-            &HashSet::from_iter(
+            names(extracted_files.get_dir(dir)),
+            HashSet::from_iter(
                 [
                     "README.md",
                     "LICENSE",
@@ -358,13 +465,12 @@ mod test {
                 ]
                 .iter()
                 .map(OsStr::new)
-                .map(Box::<OsStr>::from)
             ),
         );
 
         assert_eq!(
-            extracted_files.get_dir(&dir.join("completions")).unwrap(),
-            &HashSet::from([OsStr::new("zsh").into()]),
+            names(extracted_files.get_dir(&dir.join("completions"))),
+            HashSet::from([OsStr::new("zsh")]),
         );
 
         assert!(extracted_files.has_file(&dir.join("cargo-watch")));
@@ -379,30 +485,32 @@ mod test {
 
         // sccache, tgz and zip
         let sccache_config = [
-            ("https://github.com/mozilla/sccache/releases/download/v0.3.3/sccache-v0.3.3-x86_64-pc-windows-msvc.tar.gz", PkgFmt::Tgz),
-            ("https://github.com/mozilla/sccache/releases/download/v0.3.3/sccache-v0.3.3-x86_64-pc-windows-msvc.zip", PkgFmt::Zip),
+            (
+                "https://github.com/mozilla/sccache/releases/download/v0.3.3/sccache-v0.3.3-x86_64-pc-windows-msvc.tar.gz",
+                PkgFmt::Tgz,
+            ),
+            (
+                "https://github.com/mozilla/sccache/releases/download/v0.3.3/sccache-v0.3.3-x86_64-pc-windows-msvc.zip",
+                PkgFmt::Zip,
+            ),
         ];
 
         for (sccache_url, fmt) in sccache_config {
-            let extracted_files = Download::new(client.clone(), Url::parse(sccache_url).unwrap())
-                .and_extract(fmt, tempdir().unwrap())
-                .await
-                .unwrap();
+            let extracted_files = get_and_extract(&client, sccache_url, fmt).await;
 
             let dir = Path::new("sccache-v0.3.3-x86_64-pc-windows-msvc");
 
             assert_eq!(
-                extracted_files.get_dir(Path::new(".")).unwrap(),
-                &HashSet::from([dir.as_os_str().into()])
+                names(extracted_files.get_dir(Path::new("."))),
+                HashSet::from([dir.as_os_str()])
             );
 
             assert_eq!(
-                extracted_files.get_dir(dir).unwrap(),
-                &HashSet::from_iter(
+                names(extracted_files.get_dir(dir)),
+                HashSet::from_iter(
                     ["README.md", "LICENSE", "sccache.exe"]
                         .iter()
                         .map(OsStr::new)
-                        .map(Box::<OsStr>::from)
                 ),
             );
         }
